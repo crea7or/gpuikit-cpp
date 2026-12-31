@@ -20,6 +20,11 @@ BOOL WINAPI inspect_menu(HMENU menu, UINT flags, int x, int y, int, HWND, LPCREC
 BOOL WINAPI choose_child(HMENU menu, UINT, int, int, int, HWND, LPCRECT) {
   return static_cast<BOOL>(GetMenuItemID(GetSubMenu(menu, 2), 0));
 }
+BOOL WINAPI inspect_separator(HMENU menu, UINT, int, int, int, HWND, LPCRECT) {
+  const auto child = GetSubMenu(menu, 2);
+  return GetMenuItemCount(menu) == 3 && (GetMenuState(menu, 1, MF_BYPOSITION) & MF_SEPARATOR) &&
+         GetMenuItemCount(child) == 2 && (GetMenuState(child, 0, MF_BYPOSITION) & MF_SEPARATOR);
+}
 void verify_menu() {
   using namespace gpui_kit;
   NativeMenu menu;
@@ -28,6 +33,15 @@ void verify_menu() {
     ++*owner;
   });
   menu.add({2, "Disabled", false}, owner, [] {});
+  NativeMenu divided;
+  divided.add({1, "Copy"}, owner, [&] {
+    ++*owner;
+  });
+  divided.add(gpui::MenuItem::separator(), owner, [] {});
+  divided.add({2, "More", true, false, {gpui::MenuItem::separator(), {3, "Item"}}}, owner, [] {});
+  if (!detail::track_menu(divided, GetDesktopWindow(), menu_x, menu_y, inspect_separator) || *owner != 1)
+    throw std::runtime_error("native menu separator");
+  *owner = 0;
   unsigned chosen = 0;
   menu.add({3, "Group", true, false, {{4, "Item"}}}, owner, [&](unsigned id) {
     chosen = id;

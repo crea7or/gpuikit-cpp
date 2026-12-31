@@ -33,7 +33,7 @@ class InlineFlow {
   struct Child {
     gpui::TextRange bytes;
     gpui::Rect box;  // Relative to the piece.
-    float baseline;
+    float baseline{};
     InlineElement object;
   };
   // A paragraph is one piece, or more when a line breaks after a URL scheme.

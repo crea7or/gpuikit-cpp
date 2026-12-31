@@ -234,6 +234,7 @@ struct Gallery final : View {
   Id current_focus = 0;
   std::optional<Id> restore_focus;
   Id draft_focus = 0;
+  Id credential_focus = 0;
   void changed(WindowChange change) override {
     if (change == WindowChange::appearance) {
       auto tokens = *theme.snapshot();
@@ -504,6 +505,12 @@ struct Gallery final : View {
       focus = *restore_focus;
     current_focus = focus;
     const auto active = overlays.top() ? Id{} : focus;
+    const auto credential = overlays.top() == gallery_ui::sign_in ? overlays.focus() : 0;
+    if (credential_focus != credential) {
+      login.focus(credential == gallery_ui::login);
+      password.focus(credential == gallery_ui::password);
+      credential_focus = credential;
+    }
     if (draft_focus != active) {
       channel.draft.focus(active == gallery_ui::channel_input);
       thread.draft.focus(active == gallery_ui::thread_input);
@@ -700,7 +707,10 @@ struct Gallery final : View {
             item.borderColor = t->accent;
             item.borderWidth = 2;
           }
-          scene.defer(std::move(item), gallery_ui::control_layer);
+          Scene contents;
+          field.paint_editor(contents, std::move(item), key * gallery_ui::editor_base);
+          for (auto& node : contents.nodes)
+            scene.defer(std::move(node), gallery_ui::control_layer);
         }
       } else {
         otp.paint(scene,

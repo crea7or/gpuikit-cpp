@@ -307,7 +307,7 @@ WindowMetrics WindowMetrics::resolve(float scale, bool maximized, bool fullscree
 }
 bool SliderState::handle(const gpui::Event& e, Rect box, bool rtl) {
   if (e.kind == Kind::cancel) {
-    captured = false;
+    captured = undecided = false;
     return false;
   }
   if (box.w <= 0)
@@ -317,11 +317,13 @@ bool SliderState::handle(const gpui::Event& e, Rect box, bool rtl) {
     f = 1 - f;
   if (e.kind == Kind::down) {
     captured = true;
+    press_x = e.x;
+    undecided = second && first == *second;
     active = second && std::abs(mapping.fraction(*second) - f) < std::abs(mapping.fraction(first) - f) ? 1 : 0;
   }
-  double& current = active && second ? *second : first;
   double next{};
   if (e.kind == Kind::key_down) {
+    const auto current = active && second ? *second : first;
     auto range = *mapping.present(1, {}, current).range;
     auto delta = range.step > 0 ? range.step : (range.maximum - range.minimum) / slider_intervals;
     if (e.code == key_code::home)
@@ -336,17 +338,34 @@ bool SliderState::handle(const gpui::Event& e, Rect box, bool rtl) {
     next = mapping.value(mapping.fraction(next));
   } else if (captured && (e.kind == Kind::move || e.kind == Kind::down || e.kind == Kind::up)) {
     next = mapping.value(f);
+    // Neither of two coinciding thumbs is nearer. Take the one that can follow
+    // the pointer in its first direction.
     if (e.kind == Kind::up)
       captured = false;
+    if (undecided) {
+      const auto center = mapping.fraction(first);
+      const auto thumb_x = box.x + static_cast<float>(rtl ? 1 - center : center) * box.w;
+      // Track clicks jump immediately. Inside the thumb, ignore the grab
+      // offset until the pointer can move a value in the drag direction.
+      if (std::abs(press_x - thumb_x) <= thumb_radius &&
+          (e.x == press_x || next == first || (next > first) != ((e.x > press_x) != rtl))) {
+        undecided = captured;
+        return false;
+      }
+      active = next > first ? 1 : 0;
+      undecided = false;
+    }
   } else
     return false;
   if (second)
     next = active ? std::max(next, first) : std::min(next, *second);
+  double& current = active && second ? *second : first;
   if (next == current)
     return false;
   current = next;
-  if (changed)
-    changed(first, second);
+  // The callback may replace itself or destroy the slider.
+  if (auto notify = changed)
+    notify(first, second);
   return true;
 }
 void SliderState::paint(gpui::Scene& scene, Id id, Rect box, const ThemeTokens& t, std::string label) const {
@@ -407,7 +426,10 @@ std::optional<Id> Select::value() const {
   return {};
 }
 bool Select::handle(const gpui::Event& e) {
-  if (showing && (e.kind == Kind::up || e.kind == Kind::activate)) {
+  // GPUI activates the focused trigger when Enter or Space is released. That
+  // event carries the key code instead of an option ID.
+  const bool key_release = e.click && (e.code == key_code::enter || e.code == key_code::space);
+  if (showing && !key_release && (e.kind == Kind::up || e.kind == Kind::activate)) {
     const auto item = std::ranges::find(items, Id{e.code}, &Option::id);
     if (item != items.end() && !item->disabled) {
       // Close first. The change callback may reopen or replace the options.
@@ -419,7 +441,8 @@ bool Select::handle(const gpui::Event& e) {
     scroll.wheel(-e.y * option_pixels);
     return true;
   }
-  if (e.kind != Kind::key_down)
+  // Holding Enter must not accept an option right after opening the list.
+  if (e.kind != Kind::key_down || (e.code == key_code::enter && e.repeat))
     return false;
   if (!showing)
     return (e.code == key_code::enter || e.code == key_code::down) && open();
@@ -483,11 +506,20 @@ gpui::Scene NativeMenuPopup::fallback(Rect box, float height, const ThemeTokens&
   // with its commands indented below it.
   auto add = [&](auto& self, const std::vector<gpui::MenuItem>& items, float inset, bool enabled) -> void {
     for (const auto& item : items) {
+      if (item.title.empty() && item.children.empty()) {
+        Element line{0, {box.x + inset, box.y + height / 2, std::max(0.f, box.w - inset), 1}, "", Role::label, t.muted};
+        line.radius = 0;
+        line.hitTest = line.tabStop = false;
+        scene.add(std::move(line));
+        box.y += height;
+        continue;
+      }
       const bool available = enabled && item.enabled;
       const bool heading = !item.children.empty();
       const Rect row{box.x + inset, box.y, std::max(0.f, box.w - inset), box.h};
       auto node = Button{item.id, item.title, !available || heading, item.checked}.present(row, t);
-      node.role = Role::menuItem;
+      // A heading may lack an ID, which interactive roles require.
+      node.role = item.id ? Role::menuItem : Role::label;
       node.checked = item.checked;
       scene.add(std::move(node));
       box.y += height;

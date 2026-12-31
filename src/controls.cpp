@@ -161,8 +161,9 @@ gpui::Element Button::present(Rect box, const ThemeTokens& t, bool focus_visible
   return e;
 }
 bool Checkbox::handle(const gpui::Event& event) {
-  if (disabled || event.repeat ||
-      !(event.keyboard_click() || event.kind == gpui::Kind::activate || event.kind == gpui::Kind::up))
+  // GPUI follows a Space or Enter press with an activation. React only to the
+  // latter, or a single press would toggle twice.
+  if (disabled || event.repeat || !(event.kind == gpui::Kind::activate || event.kind == gpui::Kind::up))
     return false;
   activate();
   return true;
@@ -241,7 +242,7 @@ Id Choices::active_panel() const {
 bool Choices::handle(const gpui::Event& e, Id id, bool rtl) {
   if (e.kind == gpui::Kind::key_down && e.code >= key_code::left && e.code <= key_code::down)
     return move(e.code >= key_code::right, rtl && (e.code == key_code::left || e.code == key_code::right));
-  if (e.repeat || !(e.keyboard_click() || e.kind == gpui::Kind::activate || e.kind == gpui::Kind::up))
+  if (e.repeat || !(e.kind == gpui::Kind::activate || e.kind == gpui::Kind::up))
     return false;
   auto item = std::ranges::find(options, id, &Option::id);
   if (item == options.end() || item->disabled)
@@ -551,7 +552,7 @@ bool has_command(const gpui::MenuItem& item, unsigned id) {
   if (!item.enabled)
     return false;
   if (item.children.empty())
-    return item.id == id;
+    return id != 0 && !item.title.empty() && item.id == id;
   return std::ranges::any_of(item.children, [id](const auto& child) {
     return has_command(child, id);
   });

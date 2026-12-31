@@ -116,10 +116,31 @@ void Input::viewport_size(float w, float h) {
   viewport = h;
   reveal();
 }
+std::string Input::display_text() const {
+  return masked ? std::string(client.shaped().stops().size() - 1, '*') : client.text();
+}
 gpui::Element Input::present(gpui::Id id, float w, float cap) {
-  viewport_size(w, cap - editor_padding);
-  auto s = masked ? std::string(client.shaped().stops().size() - 1, '*') : client.text();
-  gpui::Element e{id, {0, 0, w, std::min(cap, client.shaped().height() + editor_padding)}, s, gpui::Role::edit};
+  viewport_size(multiline ? w : w - editor_padding, cap - editor_padding);
+  const auto& shape = client.shaped();
+  gpui::Element e{id, {0, 0, w, std::min(cap, shape.height() + editor_padding)}, display_text(), gpui::Role::edit};
+  if (!multiline && !pans) {
+    pans = true;
+    pan();
+  }
+  if (!multiline && across > 0) {
+    // A single edit element has no child transform. Collapse the clipped prefix
+    // into a spacer, retaining the complete display value for accessibility.
+    auto first = shape.hit(across, 0);
+    if (shape.caret(first).x < across)
+      first = shape.adjacent_stop(first, true);
+    const auto& stops = shape.stops();
+    const auto count = masked ? static_cast<size_t>(std::ranges::lower_bound(stops, first) - stops.begin()) : first;
+    if (count) {
+      gpui::TextRun prefix{0, count};
+      prefix.object = gpui::InlineMetrics{std::max(0.f, shape.caret(first).x - across), 0, 0};
+      e.runs.push_back(std::move(prefix));
+    }
+  }
   e.wrap = wrap;
   e.automationId = "input-" + std::to_string(id);
   return e;
@@ -218,6 +239,8 @@ struct Parser {
   std::exception_ptr error;
   std::vector<std::optional<size_t>> stack;
   bool break_line = false;
+  bool in_code = false;
+  std::string indent;
   size_t cursor = 0;
   template <class F>
   static int guard(void* data, F fn) noexcept {
@@ -265,6 +288,22 @@ struct Parser {
     doc.source_bytes.insert(doc.source_bytes.end(), s.size(), first);
     doc.source_ends.insert(doc.source_ends.end(), s.size(), last);
     doc.display += s;
+  }
+  // The parser expands the indentation of a code line into spaces of its own.
+  // Map them to the source whitespace before the line's content.
+  void flush_indent(std::optional<size_t> content) {
+    if (indent.empty())
+      return;
+    const std::string_view source = doc.source;
+    auto first = cursor, last = cursor;
+    if (content) {
+      const auto before = source.substr(0, *content).find_last_not_of(" \t");
+      first = before == source.npos ? 0 : before + 1;
+      last = *content;
+    } else {
+      last = std::min(source.find_first_not_of(" \t", cursor), source.size());
+    }
+    substitute(std::exchange(indent, {}), first, last);
   }
   void flush() {
     if (break_line && !doc.display.empty() && doc.display.back() != '\n')
@@ -331,6 +370,7 @@ struct Parser {
           p.begin(quote);
           break;
         case MD_BLOCK_CODE:
+          p.in_code = true;
           p.begin(code, attribute(static_cast<MD_BLOCK_CODE_DETAIL*>(detail)->lang));
           break;
         case MD_BLOCK_TABLE:
@@ -353,6 +393,8 @@ struct Parser {
         p.doc.source_bytes.pop_back();
         p.doc.source_ends.pop_back();
       }
+      if (type == MD_BLOCK_CODE)
+        p.in_code = false;
       p.finish();
       if (type == MD_BLOCK_UL || type == MD_BLOCK_OL)
         p.lists.pop_back();
@@ -400,6 +442,11 @@ struct Parser {
       auto base = std::bit_cast<uintptr_t>(p.doc.source.data());
       auto offset = std::bit_cast<uintptr_t>(s) - base;
       bool original = offset <= p.doc.source.size() && n <= p.doc.source.size() - offset;
+      if (p.in_code && type == MD_TEXT_CODE && !original && std::string_view(s, n) != "\n") {
+        p.indent.append(s, n);
+        return;
+      }
+      p.flush_indent(original ? std::optional<size_t>(offset) : std::nullopt);
       if (type == MD_TEXT_NULLCHAR)
         p.add("�", p.cursor, false, std::min(p.cursor + 1, p.doc.source.size()));
       else if (type == MD_TEXT_ENTITY && original)

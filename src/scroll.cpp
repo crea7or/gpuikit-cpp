@@ -9,6 +9,7 @@ constexpr auto jump_height = 32.f;
 constexpr auto jump_width = 110.f;
 constexpr auto bar_width = 6.f;
 constexpr auto min_thumb_length = 18.;
+constexpr auto rounding = 1e-6;
 constexpr auto fade_duration_ms = 200.f;
 constexpr auto fade_end = 2200ms;
 constexpr auto fade_start = 2000ms;
@@ -70,8 +71,11 @@ void Scrollbar::press(double at, double track) {
 }
 void Scrollbar::drag(double at, double track) {
   auto len = thumb(track).second;
-  if (grip && track > len && std::isfinite(at))
-    pos_ = std::clamp((at - *grip * len) / (track - len), 0., 1.) * limit();
+  if (grip && track > len && std::isfinite(at)) {
+    const auto travel = track - len, top = at - *grip * len;
+    // Rounding must not leave the thumb just short of the end.
+    pos_ = travel - top < rounding ? limit() : std::max(0., top / travel) * limit();
+  }
 }
 double MessageScroller::prefix(size_t i) const {
   if (i == size())
@@ -427,6 +431,7 @@ bool MessageScroller::handle(const gpui::Event& e, gpui::Id target, const Messag
     return e.kind == Kind::up;
   // Rows or the offset can have changed since the last frame.
   sync_bar();
+  const auto before = bar.offset();
   if (e.kind == Kind::down) {
     bar.press(e.y - track->y, track->h);
   } else {
@@ -434,7 +439,9 @@ bool MessageScroller::handle(const gpui::Event& e, gpui::Id target, const Messag
     if (e.kind == Kind::up)
       bar.cancel();
   }
-  seek(bar.offset());
+  // The synchronized offset can differ from the position by a rounding error.
+  if (bar.offset() != before)
+    seek(bar.offset());
   return true;
 }
 void MessageScroller::sync_bar() {

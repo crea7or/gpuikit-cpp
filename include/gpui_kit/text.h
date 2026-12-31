@@ -27,6 +27,9 @@ class Input {
   std::optional<size_t> anchor;
   std::optional<float> desired;
   float scroll = 0, viewport = 0;
+  float across = 0;
+  // Enabled once a presenter has established the text viewport.
+  bool pans = false;
   bool captured = false, focused = false;
   std::chrono::milliseconds elapsed{};
   std::optional<gpui::Kind> group;
@@ -40,7 +43,10 @@ class Input {
     elapsed = {};
   }
   void reveal();
+  void pan();
+  size_t head() const;
   void paint_contents(gpui::Scene&, gpui::Id, gpui::Rect, std::optional<unsigned>, gpui::Id);
+  std::string display_text() const;
   void move(unsigned key, bool extend, bool word);
   size_t word_stop(size_t byte, bool forward) const;
   size_t visual_step(size_t byte, bool right, std::optional<size_t> collapse);
@@ -104,6 +110,7 @@ class Input {
   bool blink(std::chrono::milliseconds);
   void pointer(gpui::Kind, float x, float y, bool extend = false);
   float scroll_offset() const { return scroll; }
+  float horizontal_offset() const { return across; }
   gpui::Rect candidate() const;
   void misspellings(std::vector<gpui::TextRange>);
   std::vector<gpui::Rect> decorations() const;

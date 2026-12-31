@@ -3,6 +3,8 @@
 #include <random>
 #include <thread>
 
+#include <gpui/testing.h>
+
 #include "branch_cases.h"
 namespace regression_case {
 inline constexpr auto row_height = 20;
@@ -50,6 +52,21 @@ inline constexpr auto large_size = 30;
 inline constexpr auto list_width = 100;
 inline constexpr auto width = 300;
 inline constexpr auto paragraph_count = 400;
+inline constexpr auto option_key = 13;
+inline constexpr auto space_key = 32;
+inline constexpr auto half = 50;
+inline constexpr auto near_half = 51;
+inline constexpr auto near_end = 90;
+inline constexpr auto target = 80;
+inline constexpr auto scroller_count = 300;
+inline constexpr auto scroller_rows = 200;
+inline constexpr auto scroller_height = 400;
+inline constexpr auto scroller_top = 10;
+inline constexpr auto percent = 100;
+inline constexpr auto document_count = 3000;
+inline constexpr auto document_parts = 12;
+inline constexpr auto field_height = 30;
+inline constexpr auto secret_length = 8;
 inline constexpr auto cache_limit = gpui::uiDefaults::layoutCacheCapacity;
 }  // namespace regression_case
 namespace cases {
@@ -270,6 +287,230 @@ void large_select() {
   REQUIRE(part.nodes.size() == 2 && part.nodes.front().id == 4);
   REQUIRE(part.nodes.front().bounds.y == 35);
   REQUIRE(choices.present(box, 10, 5000, 2).nodes.empty());
+}
+// Shows one focusable control and passes every event to it, as a window does.
+class ControlView final : public gpui::View {
+  std::function<void(const Event&)> receive;
+  gpui::Scene content;
+
+ public:
+  ControlView(std::function<void(const Event&)> handler, gpui::Scene scene)
+      : receive(std::move(handler)), content(std::move(scene)) {}
+  gpui::Scene render(float, float, Id) override { return content; }
+  void event(const Event& e, Id) override { receive(e); }
+};
+struct BlankRenderer final : gpui::Renderer {
+  void draw(const gpui::Scene&, float) override {}
+};
+gpui::TestWindow control_window(std::function<void(const Event&)> handler, gpui::Scene scene = {}) {
+  if (scene.nodes.empty())
+    scene.add({1, box, "control", gpui::Role::button});
+  auto root = std::make_shared<ControlView>(std::move(handler), std::move(scene));
+  gpui::TestWindow window(std::move(root), std::make_unique<BlankRenderer>(), true);
+  REQUIRE(window.run_frame());
+  return window;
+}
+void press(gpui::TestWindow& window, unsigned code, bool held = false) {
+  auto e = key(code);
+  window.dispatch_event(e);
+  if (held) {
+    e.repeat = true;
+    window.dispatch_event(e);
+    e.repeat = false;
+  }
+  e.kind = Kind::key_up;
+  window.dispatch_event(e);
+}
+void keyboard_controls() {
+  // A key press arrives as a key event and as an activation on release. Both
+  // used to toggle the control.
+  for (unsigned code : {regression_case::option_key, regression_case::space_key}) {
+    Checkbox check;
+    int changes = 0;
+    check.changed = [&](Check) {
+      ++changes;
+    };
+    auto window = control_window([&](const Event& e) {
+      check.handle(e);
+    });
+    window.simulate_click({1, 1});
+    REQUIRE(changes == 1 && check.state == Check::on);
+    press(window, code);
+    REQUIRE(changes == 2 && check.state == Check::off);
+    press(window, code, true);
+    REQUIRE(changes == 3 && check.state == Check::on);
+
+    Choices bold(ChoiceMode::toggle_group);
+    bold.reset({{1, "Bold"}});
+    auto toolbar = control_window([&](const Event& e) {
+      bold.handle(e, 1);
+    });
+    toolbar.simulate_click({1, 1});
+    REQUIRE(bold.selected(1));
+    press(toolbar, code);
+    REQUIRE(!bold.selected(1));
+  }
+  // The key code on release used to choose the option with the same ID.
+  std::vector<Option> items;
+  for (Id id = 1; id <= regression_case::space_key; ++id)
+    items.push_back({id, "option"});
+  Select select;
+  select.reset(items);
+  auto window = control_window([&](const Event& e) {
+    select.handle(e);
+  });
+  window.simulate_click({1, 1});
+  press(window, regression_case::option_key);
+  REQUIRE(select.expanded() && !select.value());
+  press(window, regression_case::space_key);
+  REQUIRE(select.expanded() && !select.value());
+  press(window, regression_case::option_key);
+  REQUIRE(!select.expanded() && select.value() == 1);
+  // Holding Enter opens the list without accepting an option.
+  select.reset(items);
+  press(window, regression_case::option_key, true);
+  REQUIRE(select.expanded());
+  // Pointers and accessibility clients still choose options by their ID.
+  Event invoke{Kind::activate};
+  invoke.code = regression_case::option_key;
+  REQUIRE(select.handle(invoke) && select.value() == 13);
+}
+void coinciding_thumbs() {
+  using namespace regression_case;
+  const Slider scale(0, percent);
+  auto drag = [&](double start, float from, float to) {
+    SliderState range{scale, start, start};
+    range.handle({Kind::down, from}, box);
+    range.handle({Kind::move, to}, box);
+    range.handle({Kind::up, to}, box);
+    return std::pair(std::lround(range.first), std::lround(*range.second));
+  };
+  auto same = [](std::pair<long, long> range, long first, long second) {
+    return range.first == first && range.second == second;
+  };
+  REQUIRE(same(drag(0, 0, target), 0, target));
+  REQUIRE(same(drag(half, near_half, target), half, target));
+  REQUIRE(same(drag(half, near_half, left), left, half));
+  REQUIRE(same(drag(half, half - 1, target), half, target));
+  SliderState overlap{scale, half, half};
+  int changes = 0;
+  overlap.changed = [&](double, std::optional<double>) {
+    ++changes;
+  };
+  for (auto finish : {Kind::up, Kind::cancel}) {
+    REQUIRE(!overlap.handle({Kind::down, near_half}, box));
+    REQUIRE(!overlap.handle({Kind::move, near_half}, box));
+    REQUIRE(!overlap.handle({finish, near_half}, box));
+    REQUIRE(!overlap.captured && !overlap.undecided && !changes);
+  }
+  REQUIRE(!overlap.handle({Kind::down, near_half}, box, true));
+  constexpr auto subpixel_drag = .5f;
+  REQUIRE(!overlap.handle({Kind::move, half + subpixel_drag}, box, true));
+  REQUIRE(overlap.handle({Kind::move, left}, box, true));
+  REQUIRE(overlap.first == half && std::lround(*overlap.second) == percent - left && changes == 1);
+  SliderState track{scale, half, half};
+  REQUIRE(track.handle({Kind::down, target}, box) && std::lround(*track.second) == target);
+  REQUIRE(same(drag(half, half, left), left, half));
+  REQUIRE(same(drag(percent, near_end, left), left, percent));
+  // A thumb stops at the other one instead of pushing past it.
+  SliderState range{scale, left, half};
+  range.handle({Kind::down, half}, box);
+  for (int x : {left, 0})
+    range.handle({Kind::move, static_cast<float>(x)}, box);
+  REQUIRE(range.active == 1 && range.first == left && *range.second == left);
+}
+// Records whether the slider destroys its callback during the call.
+struct SelfReplacing {
+  SliderState* slider;
+  std::shared_ptr<int> alive = std::make_shared<int>();
+  bool* survived;
+  void operator()(double, std::optional<double>) const {
+    const std::weak_ptr watch = alive;
+    slider->changed = {};
+    *survived = !watch.expired();
+  }
+};
+void slider_callbacks() {
+  SliderState slider{Slider(0, 1), 0, {}};
+  bool survived = false;
+  slider.changed = SelfReplacing{&slider, std::make_shared<int>(), &survived};
+  REQUIRE(slider.handle({Kind::down, 1}, box) && survived);
+}
+void separators() {
+  NativeMenuPopup popup;
+  auto owner = std::make_shared<int>();
+  popup.menu.add({1, "Copy"}, owner, [] {});
+  popup.menu.add(gpui::MenuItem::separator(), owner, [&] {
+    ++*owner;
+  });
+  popup.menu.add(gpui::MenuItem::submenu("More", {{2, "Item"}}), owner, [] {});
+  auto scene = popup.fallback(box, regression_case::row_height, *Theme{}.snapshot());
+  REQUIRE(scene.nodes.size() == 4);
+  const auto& line = scene.nodes[1];
+  REQUIRE(!line.hitTest && !line.tabStop && line.bounds.h == 1 && line.bounds.y == 30);
+  REQUIRE(scene.nodes[2].bounds.y == 40);
+  // GPUI rejects a frame with an interactive node that lacks an ID.
+  control_window([](const Event&) {}, std::move(scene));
+  popup.menu.add(gpui::MenuItem::submenu("Nested", {{3, ""}, {4, "Run"}}), owner, [&] {
+    ++*owner;
+  });
+  REQUIRE(!popup.menu.invoke(0) && !popup.menu.invoke(3) && !*owner);
+  REQUIRE(popup.menu.invoke(4) && *owner == 1);
+}
+void resting_thumb() {
+  using namespace regression_case;
+  // Clicking the thumb at the end used to scroll up by a rounding error.
+  std::mt19937 random(seed);
+  size_t clicked = 0;
+  for (int round = 0; round < scroller_count; ++round) {
+    MessageScroller list;
+    std::vector<Row> rows;
+    const auto count = 1 + random() % scroller_rows;
+    for (Id id = 1; id <= count; ++id)
+      rows.push_back({id, row_height + static_cast<double>(random() % list_height) / 3});
+    REQUIRE(list.append(rows));
+    gpui::Scene scene;
+    const auto height = static_cast<float>(list_height + random() % scroller_height);
+    list.present(scene, {0, scroller_top, width, height}, renderers);
+    const auto thumb = std::ranges::find(scene.nodes, renderers.thumb_id, &gpui::Element::id);
+    if (thumb == scene.nodes.end())
+      continue;
+    ++clicked;
+    const auto y = thumb->bounds.y + thumb->bounds.h * static_cast<float>(1 + random() % (percent - 1)) / percent;
+    auto send = [&](Kind kind, float at) {
+      return list.handle({kind, width, at}, renderers.thumb_id, renderers);
+    };
+    REQUIRE(send(Kind::down, y) && list.following_tail());
+    REQUIRE(send(Kind::up, y) && list.following_tail() && list.offset() == list.limit());
+    // Dragging away and back also returns to the end.
+    REQUIRE(send(Kind::down, y) && send(Kind::move, y - row_height) && !list.following_tail());
+    REQUIRE(send(Kind::up, y) && list.following_tail());
+  }
+  REQUIRE(clicked > scroller_count / 2);
+}
+void code_indentation() {
+  // The spaces that stand for a tab used to map to the end of a later line.
+  const auto doc = markdown("1.  \ta = 1;\n    \tb = 2;\n");
+  REQUIRE(doc.display == "1.  a = 1;\n b = 2;\n");
+  auto raw = [&](std::string_view text) {
+    const auto first = doc.display.find(text);
+    return doc.copy({first, first + text.size()}, true);
+  };
+  REQUIRE(raw(" a = 1;") == "  \ta = 1;" && raw(" b = 2;") == "    \tb = 2;");
+  REQUIRE(raw("a = 1;\n b = 2;") == "a = 1;\n    \tb = 2;");
+  // Source offsets never run backwards.
+  const std::vector<std::string> parts{
+      "a", " ", "\n", "\n\n", "\t", "    ", "- ", "1. ", "> ", "```\n", "`", "**", "&amp;", std::string(1, '\0')};
+  std::mt19937 random(regression_case::seed);
+  for (int i = 0; i < regression_case::document_count; ++i) {
+    std::string source;
+    for (auto n = random() % regression_case::document_parts; n; --n)
+      source += parts[random() % parts.size()];
+    const auto result = markdown(source);
+    REQUIRE(std::ranges::is_sorted(result.source_bytes));
+    for (size_t k = 0; k < result.source_ends.size(); ++k)
+      REQUIRE(result.source_bytes[k] <= result.source_ends[k]);
+  }
 }
 void highlighting() {
   using namespace std::chrono;
@@ -669,7 +910,10 @@ MarkdownExtensions chips() {
   return {{}, {[](auto, const MarkdownNode& node, auto) -> std::optional<InlineElement> {
             if (node.kind != NodeKind::strong)
               return {};
-            return InlineElement{"chip", 40, 30, 22, {}};
+            constexpr auto baseline = 22;
+            constexpr auto height = 30;
+            constexpr auto width = 40;
+            return InlineElement{"chip", width, height, baseline, {}};
           }}};
 }
 // The visible part of a flow must equal the same part of a complete layout.
@@ -712,6 +956,21 @@ double compare_view(const InlineFlow& flow, const InlineFlow& full, float width,
   return shift;
 }
 void random_views(gpui::TextSystem& sys) {
+  constexpr auto final_batch = 7;
+  constexpr auto batch_range = 20;
+  constexpr auto hit_tolerance = .1f;
+  constexpr auto extra_distance = 100;
+  constexpr auto scroll_range = 2000;
+  constexpr auto height_variation = 500;
+  constexpr auto minimum_height = 100;
+  constexpr auto width_variation = 600;
+  constexpr auto minimum_width = 120;
+  constexpr auto minimum_size = 12;
+  constexpr auto action_count = 6;
+  constexpr auto actions_per_view = 20;
+  constexpr auto initial_height = 400;
+  constexpr auto block_variation = 60;
+  constexpr auto minimum_blocks = 5;
   std::mt19937 random(regression_case::seed);
   const auto pick = [&](size_t limit) {
     return random() % limit;
@@ -726,7 +985,7 @@ void random_views(gpui::TextSystem& sys) {
       "wraps\n\n"};
   for (size_t round = 0; round < regression_case::rounds; ++round) {
     std::string source;
-    for (auto i = 5 + pick(60); i > 0; --i)
+    for (auto i = minimum_blocks + pick(block_variation); i > 0; --i)
       source += blocks.at(pick(blocks.size()));
     const auto doc = std::make_shared<const Document>(markdown(source, round % 2 ? chips() : MarkdownExtensions{}));
     const auto size = doc->display.size();
@@ -734,34 +993,34 @@ void random_views(gpui::TextSystem& sys) {
     InlineFlow flow(doc), full(doc);
     TextViewStyle style;
     style.rtl = round % 4 == 3;
-    float width = 300, height = 400;
+    float width = regression_case::width, height = initial_height;
     flow.layout(cache, width, height, style);
-    for (size_t step = 0; step < 20; ++step) {
-      switch (pick(6)) {
+    for (size_t step = 0; step < actions_per_view; ++step) {
+      switch (pick(action_count)) {
         case 0:
-          style.size = static_cast<float>(12 + 4 * pick(3));
+          style.size = static_cast<float>(minimum_size + 4 * pick(3));
           [[fallthrough]];
         case 1:
-          width = static_cast<float>(120 + pick(600));
-          height = static_cast<float>(100 + pick(500));
+          width = static_cast<float>(minimum_width + pick(width_variation));
+          height = static_cast<float>(minimum_height + pick(height_variation));
           flow.layout(cache, width, height, style);
           break;
         case 2:
-          flow.scroll(cache, static_cast<double>(pick(2000)) - 1000);
+          flow.scroll(cache, static_cast<double>(pick(scroll_range)) - scroll_range / 2);
           break;
         case 3:
-          flow.scroll_to(cache, static_cast<double>(pick(static_cast<size_t>(flow.height()) + 100)));
+          flow.scroll_to(cache, static_cast<double>(pick(static_cast<size_t>(flow.height()) + extra_distance)));
           break;
         case 4: {
           const auto byte = full.hit(static_cast<float>(pick(300)), static_cast<float>(pick(5000)));
           const auto caret = flow.reveal(cache, byte);
-          REQUIRE(caret.y > -.1f && caret.y + caret.h < height + .1f);
+          REQUIRE(caret.y > -hit_tolerance && caret.y + caret.h < height + hit_tolerance);
           break;
         }
         default: {
           // Measuring must not move the text in view.
           const auto before = flow.selection({0, size});
-          flow.measure(cache, pick(20));
+          flow.measure(cache, pick(batch_range));
           REQUIRE(flow.selection({0, size}) == before);
         }
       }
@@ -771,18 +1030,22 @@ void random_views(gpui::TextSystem& sys) {
       const auto x = static_cast<float>(pick(700)) - 50, y = static_cast<float>(pick(static_cast<size_t>(height) - 4));
       const auto hit = flow.hit(x, y);
       // Rounding can move a point across the edge of a line.
-      REQUIRE(std::ranges::any_of(std::array{0.f, -.1f, .1f}, [&](float nudge) {
+      REQUIRE(std::ranges::any_of(std::array{0.f, -hit_tolerance, hit_tolerance}, [&](float nudge) {
         return hit == full.hit(x, static_cast<float>(y + shift) + nudge);
       }));
     }
-    while (flow.measure(cache, 7)) {}
+    while (flow.measure(cache, final_batch)) {}
     REQUIRE(flow.settled() && flow.height() == full.height());
     flow.scroll_to(cache, 0);
     full.wheel(flow.horizontal_offset() - full.horizontal_offset());
     REQUIRE(compare_view(flow, full, width, height, size) == 0);
   }
 }
+constexpr auto flow_batch = 50;
+constexpr auto caret_tolerance = .01f;
 void visible_flows(gpui::TextSystem& sys) {
+  constexpr auto scroll_tolerance = .01;
+  constexpr auto small_scroll = 5;
   constexpr float height = 200;
   std::string source;
   for (size_t i = 0; i < regression_case::sentence_count; ++i)
@@ -792,9 +1055,9 @@ void visible_flows(gpui::TextSystem& sys) {
   Counting counter(sys);
   gpui::LayoutCache cache(counter);
   InlineFlow flow(doc);
-  REQUIRE(flow.measure(cache, 5) == regression_case::sentence_count && !flow.settled());
-  REQUIRE(flow.scroll(cache, 5) == 5 && flow.reveal(cache, 0) == Rect{});
-  flow.scroll_to(cache, 5);
+  REQUIRE(flow.measure(cache, small_scroll) == regression_case::sentence_count && !flow.settled());
+  REQUIRE(flow.scroll(cache, small_scroll) == small_scroll && flow.reveal(cache, 0) == Rect{});
+  flow.scroll_to(cache, small_scroll);
   // The work depends on the view, not on the document.
   const auto calls = [&](auto action) {
     counter.calls = 0;
@@ -805,7 +1068,7 @@ void visible_flows(gpui::TextSystem& sys) {
             flow.layout(cache, regression_case::width, height);
           }) < 20);
   REQUIRE(calls([&] {
-            flow.scroll_to(cache, flow.height() / 2.);
+            flow.scroll_to(cache, flow.height() / 2);
           }) < 20);
   REQUIRE(calls([&] {
             flow.layout(cache, regression_case::input_width, height);
@@ -818,7 +1081,7 @@ void visible_flows(gpui::TextSystem& sys) {
     const auto byte = flow.hit(0, 1);
     return doc->display.rfind('\n', byte) + 1;
   };
-  flow.scroll_to(cache, flow.height() / 3.);
+  flow.scroll_to(cache, flow.height() / 3);
   const auto first = first_line();
   REQUIRE(first > 1000);
   TextViewStyle large;
@@ -834,7 +1097,7 @@ void visible_flows(gpui::TextSystem& sys) {
   // The end stays in view, and the unused part of a movement is returned.
   REQUIRE(flow.hit(0, height) >= size - 40);
   REQUIRE(flow.scroll(cache, 10) == 10 && flow.scroll(cache, 0) == 0);
-  REQUIRE(flow.scroll(cache, -10) == 0 && std::abs(flow.scroll(cache, 15) - 5) < .01);
+  REQUIRE(flow.scroll(cache, -10) == 0 && std::abs(flow.scroll(cache, 15) - 5) < scroll_tolerance);
   REQUIRE(flow.scroll(cache, -regression_case::overscroll) < 0 && flow.offset() == 0);
   REQUIRE(flow.scroll(cache, -10) == -10 && flow.offset() == 0);
   REQUIRE(flow.scroll(cache, 30) == 0 && flow.offset() == 30);
@@ -851,16 +1114,17 @@ void visible_flows(gpui::TextSystem& sys) {
   // A caret in view does not move it. Others end at the nearest edge.
   const auto start = doc->display.find("paragraph 1000");
   auto caret = flow.reveal(cache, start);
-  REQUIRE(std::abs(caret.y + caret.h - height) < .01f && flow.hit(0, caret.y + 1) == start);
+  REQUIRE(std::abs(caret.y + caret.h - height) < caret_tolerance && flow.hit(0, caret.y + 1) == start);
   const auto place = flow.offset();
   REQUIRE(flow.reveal(cache, start) == caret && flow.offset() == place);
   REQUIRE(flow.reveal(cache, doc->display.find("paragraph 900")).y == 0);
   caret = flow.reveal(cache, size);
-  REQUIRE(caret.y > 0 && caret.y + caret.h < height + .01f);
+  REQUIRE(caret.y > 0 && caret.y + caret.h < height + caret_tolerance);
 
   // Only the paragraphs near the view keep their layouts.
-  flow.scroll_to(cache, flow.height() / 2.);
-  while (flow.measure(cache, 100)) {}
+  flow.scroll_to(cache, flow.height() / 2);
+  constexpr auto measure_batch = 100;
+  while (flow.measure(cache, measure_batch)) {}
   for (size_t i = 0; i < regression_case::sentence_count; ++i)
     cache.shape("other", regression_case::width);
   REQUIRE(cache.size() == regression_case::cache_limit);
@@ -873,20 +1137,26 @@ void visible_flows(gpui::TextSystem& sys) {
             flow.measure(cache, 100);
           }) == 0);
   REQUIRE(full.scroll(reference, 5) == 5 && full.offset() == 0);
-  full.scroll_to(reference, 5);
+  full.scroll_to(reference, small_scroll);
   REQUIRE(full.offset() == 0 && full.reveal(reference, start).y > 1000);
 
   const auto empty_doc = std::make_shared<const Document>(markdown(""));
   InlineFlow empty(empty_doc);
   empty.layout(cache, regression_case::width, height);
-  empty.scroll_to(cache, 5);
+  empty.scroll_to(cache, small_scroll);
   REQUIRE(empty.settled() && empty.height() == 0 && empty.scroll(cache, 5) == 5 && empty.hit(5, 5) == 0);
   REQUIRE(empty.reveal(cache, 0) == Rect{});
 }
 void interrupted_flows(gpui::TextSystem& sys) {
   constexpr float height = 200;
+  constexpr auto wheel_step = 1000;
+  constexpr auto short_lines = 100;
+  constexpr auto reentrant_position = 3000;
+  constexpr auto reduced_height = 50;
+  constexpr auto scroll_position = 1000;
+  constexpr auto paragraphs = 200;
   std::string source;
-  for (size_t i = 0; i < 200; ++i)
+  for (size_t i = 0; i < paragraphs; ++i)
     source += "paragraph " + std::to_string(i) + " with **a** chip\n\n";
   const auto doc = std::make_shared<const Document>(markdown(source, chips()));
   const auto size = doc->display.size();
@@ -897,7 +1167,7 @@ void interrupted_flows(gpui::TextSystem& sys) {
   {
     gpui::LayoutCache cache(system);
     flow.layout(cache, regression_case::width, height);
-    flow.scroll_to(cache, 1000);
+    flow.scroll_to(cache, scroll_position);
   }
   // A failure at any point keeps the view, and the next call succeeds.
   const auto survives = [&](auto action) {
@@ -918,7 +1188,7 @@ void interrupted_flows(gpui::TextSystem& sys) {
     action(cache);
   };
   survives([&](auto& cache) {
-    flow.scroll_to(cache, 5000);
+    flow.scroll_to(cache, regression_case::wheel_distance);
   });
   survives([&](auto& cache) {
     flow.scroll_to(cache, 0);
@@ -935,24 +1205,27 @@ void interrupted_flows(gpui::TextSystem& sys) {
   // A renderer can lay out, scroll and resize while the flow is painted.
   flow.scroll_to(cache, 0);
   gpui::Scene expected, actual;
-  flow.paint(expected, {0, 0, 300, height}, 1);
+  flow.paint(expected, {0, 0, regression_case::width, height}, 1);
   size_t drawn = 0;
-  flow.paint(actual, {0, 0, 300, height}, 1, [&](const InlineRenderContext& context, const InlineElement& child) {
-    if (drawn++ == 0) {
-      REQUIRE(flow.resize_object(doc->objects.begin()->first, 80, 50, 40));
-      flow.layout(cache, regression_case::list_width, 50);
-      flow.scroll_to(cache, 3000);
-    }
-    return gpui::Element{context.id, context.bounds, child.fallback};
-  });
+  flow.paint(actual,
+             {0, 0, regression_case::width, height},
+             1,
+             [&](const InlineRenderContext& context, const InlineElement& child) {
+               if (drawn++ == 0) {
+                 REQUIRE(flow.resize_object(doc->objects.begin()->first, 80, 50, 40));
+                 flow.layout(cache, regression_case::list_width, reduced_height);
+                 flow.scroll_to(cache, reentrant_position);
+               }
+               return gpui::Element{context.id, context.bounds, child.fallback};
+             });
   REQUIRE(drawn > 2 && expected.nodes.size() == actual.nodes.size());
   for (size_t i = 0; i < expected.nodes.size(); ++i)
     REQUIRE(expected.nodes[i].id == actual.nodes[i].id && expected.nodes[i].bounds == actual.nodes[i].bounds);
 
   // Resized objects count wherever they are: at the top, in view, or far away.
   flow.layout(cache, regression_case::width, height);
-  flow.scroll_to(cache, 1000);
-  while (flow.measure(cache, 50)) {}
+  flow.scroll_to(cache, scroll_position);
+  while (flow.measure(cache, flow_batch)) {}
   const auto total = flow.height();
   REQUIRE(full.resize_object(doc->objects.begin()->first, 80, 50, 40));
   for (const size_t skip : {60, 40, 199}) {
@@ -962,38 +1235,40 @@ void interrupted_flows(gpui::TextSystem& sys) {
   flow.layout(cache, regression_case::width, height);
   full.layout_all(reference, regression_case::width);
   compare_view(flow, full, regression_case::width, height, size);
-  while (flow.measure(cache, 50)) {}
+  while (flow.measure(cache, flow_batch)) {}
   REQUIRE(flow.height() == full.height() && flow.height() > total);
 
   // The horizontal range grows with the wide lines that have been laid out.
   source = "```cpp\nint short_line;\n";
-  for (size_t i = 0; i < 100; ++i)
+  for (size_t i = 0; i < short_lines; ++i)
     source += "x;\n";
   source += "int a_very_long_name_for_a_line = that_does_not_fit_in_the_view + at_all;\n```";
   const auto code = std::make_shared<const Document>(markdown(source));
   InlineFlow wide(code);
   wide.layout(cache, regression_case::list_width, height);
-  const auto near_range = 1000 - wide.wheel(1000);
-  while (wide.measure(cache, 50)) {}
-  wide.wheel(-1000);
-  REQUIRE(1000 - wide.wheel(1000) > near_range + 100);
+  const auto near_range = wheel_step - wide.wheel(wheel_step);
+  while (wide.measure(cache, flow_batch)) {}
+  wide.wheel(-wheel_step);
+  REQUIRE(wheel_step - wide.wheel(wheel_step) > near_range + 100);
   const auto last = code->display.find("at_all");
   const auto caret = wide.reveal(cache, last);
   REQUIRE(wide.hit(caret.x + 1, caret.y + 2) == last);
-  REQUIRE(std::abs(wide.selection({last, last + 1}).at(0).x - caret.x) < .01f);
+  REQUIRE(std::abs(wide.selection({last, last + 1}).at(0).x - caret.x) < caret_tolerance);
 }
 void flow_regressions(gpui::TextSystem& sys) {
   Counting counter(sys);
   gpui::LayoutCache cache(counter);
   constexpr float width = 120, height = 100;
-  auto code = std::make_shared<const Document>(markdown("~~~cpp\n" + std::string(120, 'W') + "\n~~~"));
+  constexpr auto code_length = 120;
+  auto code = std::make_shared<const Document>(markdown("~~~cpp\n" + std::string(code_length, 'W') + "\n~~~"));
   InlineFlow wide(code);
   wide.layout(cache, width, height);
   const auto last = code->display.rfind('W');
   const auto caret = wide.reveal(cache, last);
   REQUIRE(caret.x >= 0 && caret.x < width && wide.horizontal_offset() > 0);
-  REQUIRE(wide.hit(caret.x + .5f, caret.y + 1) == last);
-  REQUIRE(std::abs(wide.selection({last, last + 1}).at(0).x - caret.x) < .01f);
+  constexpr auto inside_glyph = .5f;
+  REQUIRE(wide.hit(caret.x + inside_glyph, caret.y + 1) == last);
+  REQUIRE(std::abs(wide.selection({last, last + 1}).at(0).x - caret.x) < caret_tolerance);
   const auto at = wide.horizontal_offset();
   wide.reveal(cache, last - 1);
   REQUIRE(wide.horizontal_offset() == at);
@@ -1009,39 +1284,46 @@ void flow_regressions(gpui::TextSystem& sys) {
   }
 
   auto lines = std::make_shared<Document>();
-  for (int i = 0; i < 12; ++i)
+  constexpr auto line_count = 12;
+  for (int i = 0; i < line_count; ++i)
     lines->display += "x\n";
   InlineFlow scroll(lines);
   scroll.layout(cache, width, height);
   constexpr double distance = 500;
   const auto spare = scroll.scroll(cache, distance);
-  REQUIRE(std::abs(scroll.offset() + spare - distance) < .001);
-  REQUIRE(std::abs(scroll.offset() + height - scroll.height()) < .001);
-  REQUIRE(std::abs(scroll.scroll(cache, -distance) + spare) < .001);
+  constexpr auto offset_tolerance = .001;
+  REQUIRE(std::abs(scroll.offset() + spare - distance) < offset_tolerance);
+  REQUIRE(std::abs(scroll.offset() + height - scroll.height()) < offset_tolerance);
+  REQUIRE(std::abs(scroll.scroll(cache, -distance) + spare) < offset_tolerance);
   REQUIRE(scroll.offset() == 0);
   while (scroll.measure(cache, 1)) {}
   const auto total = scroll.height();
   scroll.scroll_to(cache, total / 2);
-  REQUIRE(std::abs(scroll.offset() - total / 2) < .001);
-  auto tall = std::make_shared<const Document>(markdown(sentences(20) + "\n\n**chip**", chips()));
+  REQUIRE(std::abs(scroll.offset() - total / 2) < offset_tolerance);
+  constexpr auto tall_sentences = 20;
+  auto tall = std::make_shared<const Document>(markdown(sentences(tall_sentences) + "\n\n**chip**", chips()));
   InlineFlow growing(tall);
   REQUIRE(growing.resize_object(tall->objects.begin()->first, 40, 300, 22));
   growing.layout(cache, width, height);
   const auto estimated = growing.height();
   const auto remaining = growing.scroll(cache, regression_case::overscroll);
   REQUIRE(growing.height() > estimated);
-  REQUIRE(std::abs(growing.offset() + remaining - regression_case::overscroll) < .001);
+  REQUIRE(std::abs(growing.offset() + remaining - regression_case::overscroll) < offset_tolerance);
 
-  auto links = std::make_shared<const Document>(markdown("[example](https://example.com)\n\n" + sentences(1000)));
+  constexpr auto linked_sentences = 1000;
+  auto links =
+      std::make_shared<const Document>(markdown("[example](https://example.com)\n\n" + sentences(linked_sentences)));
   InlineFlow colors(links);
   colors.layout(cache, width, height);
-  while (colors.measure(cache, 50)) {}
+  while (colors.measure(cache, flow_batch)) {}
   const auto measured = colors.height();
   cache.clear();
   counter.calls = 0;
   TextViewStyle style;
-  style.link = 0xabcdef;
-  style.foreground = 0x123456;
+  constexpr auto link_color = 0xabcdef;
+  style.link = link_color;
+  constexpr auto text_color = 0x123456;
+  style.foreground = text_color;
   colors.layout(cache, width, height, style);
   REQUIRE(colors.settled() && colors.height() == measured && counter.calls == 0);
   gpui::Scene scene;
@@ -1052,42 +1334,49 @@ void flow_regressions(gpui::TextSystem& sys) {
   auto doc = std::make_shared<const Document>(markdown("**x** and **y**", chips()));
   const auto byte = doc->objects.rbegin()->first;
   InlineFlow objects(doc);
-  REQUIRE(objects.resize_object(byte, 50, 30, 22));
-  objects.layout(cache, 400, height);
+  constexpr auto layout_width = 400;
+  constexpr auto replacement_width = 90;
+  constexpr auto original_width = 50;
+  REQUIRE(objects.resize_object(byte, original_width, 30, 22));
+  objects.layout(cache, layout_width, height);
   const auto check = [&](float expected, bool resize) {
     gpui::Scene target;
     size_t count = 0;
-    objects.paint(target, {0, 0, 400, height}, 1, [&](InlineRenderContext context, const InlineElement& child) {
-      if (++count == 1) {
-        if (resize)
-          REQUIRE(objects.resize_object(byte, 90, 30, 22));
-      } else {
-        REQUIRE(context.bounds.w == expected && child.width == expected);
-      }
-      return gpui::Element{context.id, context.bounds, child.fallback};
-    });
+    objects.paint(
+        target, {0, 0, layout_width, height}, 1, [&](InlineRenderContext context, const InlineElement& child) {
+          if (++count == 1) {
+            if (resize)
+              REQUIRE(objects.resize_object(byte, replacement_width, 30, 22));
+          } else {
+            REQUIRE(context.bounds.w == expected && child.width == expected);
+          }
+          return gpui::Element{context.id, context.bounds, child.fallback};
+        });
     REQUIRE(count == 2);
   };
-  check(50, true);
+  check(original_width, true);
   Interrupted broken(sys);
   broken.remaining = 0;
   gpui::LayoutCache failed(broken);
   fails<std::runtime_error>([&] {
-    objects.layout(failed, 400, height);
+    objects.layout(failed, layout_width, height);
   });
-  check(50, false);
+  check(original_width, false);
   REQUIRE(objects.settled());
-  objects.layout(cache, 400, height);
-  check(90, false);
+  objects.layout(cache, layout_width, height);
+  check(replacement_width, false);
 
   std::vector<gpui::LayoutCache::Value> held;
   cache.clear();
   const auto lookup = [&](unsigned i) {
-    gpui::TextRun run{0, 1, 15};
+    constexpr auto layout_width_px = 200;
+    constexpr auto font_size = 15;
+    gpui::TextRun run{0, 1, font_size};
     run.color = i + 1;
-    return cache.styled("x", 200, false, 15, false, {run});
+    return cache.styled("x", layout_width_px, false, font_size, false, {run});
   };
-  for (unsigned i = 0; i < 512; ++i)
+  constexpr auto color_count = 512;
+  for (unsigned i = 0; i < color_count; ++i)
     held.push_back(lookup(i));
   counter.calls = 0;
   for (unsigned i = 0; i < held.size(); ++i)
@@ -1151,8 +1440,137 @@ void inline_flows(gpui::TextSystem& sys) {
   REQUIRE(flow.selection({8, 9}).at(0).w == 22);
 }
 #endif
+#ifdef GPUI_HAS_WINDOWS
+void masked_geometry(gpui::TextSystem& sys) {
+  using namespace regression_case;
+  // Positions used to follow the hidden glyphs instead of the asterisks.
+  const std::string mask(secret_length, '*');
+  const auto shown = sys.shape(mask, width, false);
+  for (std::string_view letter : {"i", "W", "\xd0\x96", "\xf0\x9f\x98\x80"}) {
+    Input secret(sys, width, false, true);
+    std::string text;
+    for (int i = 0; i < secret_length; ++i)
+      text += letter;
+    secret.commit(text);
+    REQUIRE(secret.present(1, width, list_height).text == mask);
+    REQUIRE(secret.candidate() == shown->caret(secret_length));
+    const auto x = shown->caret(4).x;
+    secret.pointer(Kind::down, x, 1);
+    secret.pointer(Kind::up, x, 1);
+    REQUIRE(secret.model().selection().first == 4 * letter.size() && secret.candidate().x == x);
+    REQUIRE(secret.handle(key(right)) && secret.candidate() == shown->caret(5));
+    REQUIRE(secret.handle(key(right, false, true)));
+    const auto& shape = secret.model().shaped();
+    REQUIRE(shape.selection(0, text.size()) == shown->selection(0, secret_length));
+    REQUIRE(shape.lines().front().last == text.size());
+    REQUIRE(shape.runs().front().glyphs.back().cluster == text.size() - letter.size());
+    REQUIRE(shape.baseline() == shown->baseline());
+    fails<std::out_of_range>([&] {
+      shape.caret(text.size() + 1);
+    });
+  }
+}
+void sideways_fields(gpui::TextSystem& sys) {
+  using namespace regression_case;
+  const Rect field{left, 0, list_width, field_height};
+  // The last node is the caret of a focused field without a selection.
+  auto caret = [&](Input& input) {
+    gpui::Scene scene;
+    input.paint(scene, field_id, field);
+    const auto& node = scene.nodes.back();
+    REQUIRE(node.bounds.w == 1 && field.intersects(node.bounds));
+    REQUIRE(node.bounds.x >= field.x && node.bounds.right() <= field.right());
+    REQUIRE(node.bounds.x == field.x + input.candidate().x);
+    return scene;
+  };
+  const std::string text = "a long value that does not fit into the field";
+  for (const bool masked : {false, true}) {
+    Input input(sys, list_width, false, masked);
+    input.focus(true);
+    std::string value;
+    for (int i = 0; i < percent; ++i)
+      value += "Ж";
+    input.commit(value);
+    const auto display = masked ? std::string(percent, '*') : value;
+    auto edit = input.present(field_id, list_width, field_height);
+    REQUIRE(edit.text == display && edit.runs.size() == 1 && edit.runs.front().object);
+    REQUIRE(input.horizontal_offset() > 0 && input.candidate().x < list_width);
+    auto shown = sys.shape_styled({edit.text, list_width, false, edit.fontSize, false, edit.runs});
+    REQUIRE(std::abs(shown->caret(display.size()).x - input.candidate().x) < 1);
+    gpui::Scene painted;
+    edit.bounds = field;
+    input.paint_editor(painted, std::move(edit), field_id + 1);
+    REQUIRE(painted.nodes.size() == 3 && !painted.nodes.front().paintText);
+    const auto& content = painted.nodes[1];
+    REQUIRE(content.text == display && content.clip && content.bounds.x < field.x);
+    REQUIRE(painted.nodes.back().bounds.right() <= content.clip->right());
+    const auto scene = caret(input);
+    REQUIRE(scene.nodes[1].text == display);
+    const auto offset = input.horizontal_offset();
+    const auto hit = input.model().shaped().hit(offset + 1, 1);
+    input.pointer(Kind::down, 1, 1);
+    input.pointer(Kind::up, 1, 1);
+    REQUIRE(hit > 0 && input.model().selection().first == hit);
+    input.select({0, 0});
+    REQUIRE(input.present(field_id, list_width, field_height).runs.empty() && input.horizontal_offset() == 0);
+  }
+  for (const bool multiline : {false, true}) {
+    Input input(sys, list_width, multiline, false, false);
+    input.focus(true);
+    input.commit(text);
+    // A caller that paints the text itself sees it from its start.
+    REQUIRE(input.horizontal_offset() == 0 && input.candidate().x > list_width);
+    auto scene = caret(input);
+    const auto offset = input.horizontal_offset();
+    REQUIRE(offset > 0 && scene.nodes[1].bounds.x == field.x - offset);
+    REQUIRE(scene.nodes[1].bounds.right() >= field.right() && scene.nodes[1].clip == field);
+    // Clicks and underlines use the scrolled position.
+    const auto x = input.candidate().x;
+    input.pointer(Kind::down, x, 1);
+    input.pointer(Kind::up, x, 1);
+    REQUIRE(input.model().selection().first == text.size());
+    input.misspellings({{0, 1}, {text.size() - 1, text.size()}});
+    REQUIRE(input.decorations().front().x < 0 && input.decorations().back().x < list_width);
+    REQUIRE(input.handle(key(36)) && input.horizontal_offset() == 0);
+    caret(input);
+    for (size_t i = 0; i < text.size(); ++i) {
+      REQUIRE(input.handle(key(right)));
+      caret(input);
+    }
+    // The field scrolls back when the remaining text fits.
+    input.select({4, text.size()});
+    input.commit("");
+    REQUIRE(input.horizontal_offset() == 0);
+    caret(input);
+  }
+  // Only the row of the caret limits the range in a long document.
+  Input document(sys, list_width, true, false, false);
+  std::string rows;
+  for (int i = 0; i < paragraph_count; ++i)
+    rows += text + "\nshort\n";
+  document.focus(true);
+  document.commit(rows);
+  document.select({text.size(), text.size()});
+  caret(document);
+  REQUIRE(document.horizontal_offset() > 0);
+  REQUIRE(document.handle(key(right)) && document.horizontal_offset() == 0);
+  // Wrapped fields never scroll sideways.
+  Input wrapped(sys, list_width, true);
+  wrapped.focus(true);
+  wrapped.commit(text);
+  gpui::Scene scene;
+  wrapped.paint(scene, field_id, view);
+  REQUIRE(wrapped.horizontal_offset() == 0);
+}
+#endif
 }  // namespace
 void regressions() {
+  keyboard_controls();
+  coinciding_thumbs();
+  slider_callbacks();
+  separators();
+  resting_thumb();
+  code_indentation();
   hovering();
   random_splices();
   overflow();
@@ -1163,6 +1581,8 @@ void regressions() {
   markdown_text();
 #ifdef GPUI_HAS_WINDOWS
   const auto sys = gpui::windows_text();
+  masked_geometry(*sys);
+  sideways_fields(*sys);
   compositions(*sys);
   carets(*sys);
   large_documents(*sys);

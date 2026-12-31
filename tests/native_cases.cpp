@@ -208,7 +208,8 @@ void input(gpui::TextSystem& sys) {
     REQUIRE(draft.scroll_offset() == 0);
     masked.commit("secret");
     auto hidden = paint(masked);
-    REQUIRE(hidden.nodes.size() == 1 && hidden.nodes.front().paintText && hidden.nodes.front().text == "******");
+    REQUIRE(hidden.nodes.size() >= 2 && !hidden.nodes.front().paintText && hidden.nodes.front().text == "******");
+    REQUIRE(hidden.nodes[1].paintText && hidden.nodes[1].text == "******" && hidden.nodes[1].clip);
   }
   Input a(sys, native_case::width, true, false, false);
   struct Clip : gpui::Clipboard {

@@ -18,6 +18,11 @@ bool detail::track_menu(const NativeMenu& commands, HWND owner, int x, int y, de
     if (!menu)
       throw std::runtime_error("popup allocation");
     for (auto& item : list) {
+      if (item.title.empty() && item.children.empty()) {
+        if (!AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr))
+          throw std::runtime_error("menu separator");
+        continue;
+      }
       auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, item.title.c_str(), -1, nullptr, 0);
       if (!count)
         throw std::invalid_argument("menu title");

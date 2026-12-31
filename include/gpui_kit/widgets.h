@@ -61,6 +61,9 @@ struct SliderState {
   unsigned active = 0;
   bool captured = false;
   std::function<void(double, std::optional<double>)> changed;
+  // Set from a press on coinciding thumbs until the pointer moves away.
+  bool undecided = false;
+  float press_x = 0;
   bool handle(const gpui::Event&, Rect, bool rtl = false);
   void paint(gpui::Scene&, Id, Rect, const ThemeTokens&, std::string label) const;
 };

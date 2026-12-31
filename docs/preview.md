@@ -24,6 +24,8 @@ Preview APIs and ABI can change between builds. Install each preview to an empty
 
 InlineFlow::layout now requires the height of the view and lays out only the visible paragraphs. Replace earlier calls by layout_all to keep a complete layout with an exact height, or add the view height and adopt scroll and measure. InlineFlow::paint now reserves two element IDs per displayed byte instead of one per painted item. LayoutCache can no longer be copied or moved.
 
+Checkbox and Choices no longer react to the Space or Enter press itself. They change on the activation that GPUI sends when the key is released, like Button and Switch. Forward that event if an application passed only key presses. For single-line fields (including passwords) and unwrapped multiline fields drawn with Input::paint or Input::paint_editor, add horizontal_offset to positions passed to the text model directly, as with scroll_offset.
+
 ## Known limitations
 
 - Windows x64 is the only desktop target in this preview. A subset of the Rust controls and behaviors is covered. Text shaping, wrapping, theme fidelity and accessibility can vary by application and system.

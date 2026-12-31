@@ -238,14 +238,53 @@ class UnchangedTail {
     return first + static_cast<size_t>(it - blocks.begin());
   }
 };
+// A masked field shows one asterisk for each caret stop. Take its geometry from
+// the asterisks. The glyph widths of the text would give it away.
+class MaskLayout final : public TextLayout {
+  std::unique_ptr<TextLayout> shown;
+  std::vector<size_t> bytes;
+  size_t position(size_t byte) const {
+    if (byte > bytes.back())
+      throw std::out_of_range("masked text");
+    return static_cast<size_t>(std::ranges::upper_bound(bytes, byte) - bytes.begin()) - 1;
+  }
+
+ public:
+  MaskLayout(std::unique_ptr<TextLayout> mask, std::vector<size_t> stops)
+      : shown(std::move(mask)), bytes(std::move(stops)) {}
+  Rect bounds() const override { return shown->bounds(); }
+  float baseline() const override { return shown->baseline(); }
+  const std::vector<size_t>& stops() const override { return bytes; }
+  Rect caret(size_t byte) const override { return shown->caret(position(byte)); }
+  size_t hit(float x, float y) const override { return bytes.at(shown->hit(x, y)); }
+  std::vector<Rect> selection(size_t first, size_t last) const override {
+    return shown->selection(position(first), position(last));
+  }
+  std::vector<VisualRow> lines() const override {
+    auto rows = shown->lines();
+    for (auto& row : rows) {
+      row.first = bytes.at(row.first);
+      row.last = bytes.at(row.last);
+      row.next = bytes.at(row.next);
+    }
+    return rows;
+  }
+  std::vector<ShapedRun> runs() const override {
+    auto result = shown->runs();
+    for (auto& run : result)
+      for (auto& glyph : run.glyphs)
+        glyph.cluster = bytes.at(glyph.cluster);
+    return result;
+  }
+};
 class ParagraphSystem final : public TextSystem {
   std::reference_wrapper<TextSystem> native;
-  bool wrap;
+  bool wrap, masked;
   float width = 0;
   std::shared_ptr<const Rows> previous;
 
  public:
-  ParagraphSystem(TextSystem& system, bool soft) : native(system), wrap(soft) {}
+  ParagraphSystem(TextSystem& system, bool soft, bool mask) : native(system), wrap(soft), masked(mask) {}
   std::unique_ptr<PreparedInsertion> prepare_insert(TextLayout& shape,
                                                     size_t offset,
                                                     const std::string& value) override {
@@ -278,9 +317,9 @@ class ParagraphSystem final : public TextSystem {
       page->width = std::max(page->width, line->box.w);
     struct Pending final : PreparedInsertion {
       std::shared_ptr<Page> page;
-      ParagraphLayout* doc;
-      size_t index, added;
-      float dy;
+      ParagraphLayout* doc{};
+      size_t index{}, added{};
+      float dy{};
       void publish() noexcept override {
         auto page_index = index / page_size;
         auto& entry = page->entries[index % page_size];
@@ -312,6 +351,13 @@ class ParagraphSystem final : public TextSystem {
     return pending;
   }
   std::unique_ptr<TextLayout> shape(const std::string& text, float w, bool, float size, bool rtl) override {
+    if (masked) {
+      auto stops = native.get().shape(text, w, wrap, size, rtl)->stops();
+      if (stops.empty())
+        throw std::logic_error("invalid masked text stops");
+      auto mask = native.get().shape(std::string(stops.size() - 1, '*'), w, wrap, size, rtl);
+      return std::make_unique<MaskLayout>(std::move(mask), std::move(stops));
+    }
     if (text.size() < paragraph_threshold || text.find_first_of("\r\n") == text.npos) {
       previous.reset();
       return native.get().shape(text, w, wrap, size, rtl);
@@ -442,7 +488,7 @@ class ParagraphSystem final : public TextSystem {
 };
 }  // namespace
 Input::Input(gpui::TextSystem& system, float width, bool multi, bool mask, bool soft)
-    : paragraphs(std::make_unique<ParagraphSystem>(system, multi && soft)),
+    : paragraphs(std::make_unique<ParagraphSystem>(system, multi && soft, mask)),
       client(*paragraphs, width),
       multiline(multi),
       masked(mask),
@@ -487,16 +533,11 @@ gpui::TextRange Input::visible_bytes(float height) const {
   return document->between(scroll, scroll + height);
 }
 void Input::paint(gpui::Scene& scene, gpui::Id id, gpui::Rect box, bool accessibility) {
-  if (masked) {
-    auto e = present(id, box.w, box.h);
-    e.bounds = box;
-    scene.add(std::move(e));
-    return;
-  }
   viewport_size(box.w, box.h);
-  gpui::Element root{id, box, "", gpui::Role::group};
+  gpui::Element root{id, box, masked ? display_text() : "", masked ? gpui::Role::edit : gpui::Role::group};
+  root.paintText = false;
   root.automationId = "input-" + std::to_string(id);
-  if (accessibility)
+  if (accessibility && !masked)
     root.accessibleName = client.text();
   root.fillOpacity = 0;
   root.radius = 0;
@@ -507,10 +548,10 @@ void Input::paint_editor(gpui::Scene& scene, gpui::Element editor, gpui::Id firs
   const auto box = editor.bounds;
   const auto id = editor.id;
   const auto color = editor.foreground;
-  editor.paintText = masked;
-  scene.add(std::move(editor));
+  editor.paintText = false;
   if (masked)
-    return;
+    editor.text = display_text();
+  scene.add(std::move(editor));
   gpui::Rect inner{box.x + horizontal_padding,
                    box.y + vertical_padding,
                    std::max(1.f, box.w - horizontal_inset),
@@ -520,9 +561,13 @@ void Input::paint_editor(gpui::Scene& scene, gpui::Element editor, gpui::Id firs
 }
 void Input::paint_contents(
     gpui::Scene& scene, gpui::Id id, gpui::Rect box, std::optional<unsigned> foreground, gpui::Id next) {
+  if (!wrap && !pans) {
+    pans = true;
+    pan();
+  }
   auto& shape = client.shaped();
   auto add = [&](gpui::Rect r, std::string value, unsigned color, float alpha) {
-    r.x += box.x;
+    r.x += box.x - across;
     r.y += box.y - scroll;
     if (!box.intersects(r))
       return;
@@ -553,10 +598,10 @@ void Input::paint_contents(
       auto& b = blocks->blocks[i];
       if (b.top >= scroll + box.h)
         break;
-      add({0, b.top, box.w, b.entry->box.h}, b.entry->text, 0, 1);
+      add({0, b.top, box.w + across, b.entry->box.h}, b.entry->text, 0, 1);
     }
   } else
-    add({0, 0, box.w, shape.height()}, client.text(), 0, 1);
+    add({0, 0, box.w + across, shape.height()}, display_text(), 0, 1);
   if (blink({}) && selected.first == selected.last) {
     auto r = shape.caret(selected.first);
     r.w = 1;

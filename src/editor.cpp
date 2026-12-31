@@ -11,6 +11,7 @@ constexpr auto blink_interval_ms = 500;
 constexpr auto blink_duration = 5000ms;
 constexpr auto below_center = 1.5f;
 constexpr auto above_center = .5f;
+constexpr auto caret_width = 1.f;
 constexpr auto undo_interval = 750ms;
 }  // namespace
 
@@ -150,13 +151,29 @@ void Input::move(unsigned key, bool extend, bool word) {
   elapsed = {};
   reveal();
 }
+size_t Input::head() const {
+  const auto r = client.selection();
+  return anchor == r.last ? r.first : r.last;
+}
 gpui::Rect Input::candidate() const {
-  auto r = client.selection();
-  auto caret = client.shaped().caret(anchor == r.last ? r.first : r.last);
+  auto caret = client.shaped().caret(head());
+  caret.x -= across;
   caret.y -= scroll;
   return caret;
 }
+// Keep the caret inside an unwrapped field. The row of the caret limits the
+// range, since the widest row of a document would need every row measured.
+void Input::pan() {
+  if (!pans)
+    return;
+  const auto byte = head();
+  const auto x = client.shaped().caret(byte).x;
+  const auto end = std::max(row_width(byte), x) + caret_width;
+  across = std::min(std::max(across, x + caret_width - shaped_width), x);
+  across = std::clamp(across, 0.f, std::max(0.f, end - shaped_width));
+}
 void Input::reveal() {
+  pan();
   if (!multiline || viewport <= 0) {
     scroll = 0;
     return;
@@ -211,13 +228,13 @@ void Input::pointer(gpui::Kind kind, float x, float y, bool extend) {
     group.reset();
     desired.reset();
     if (!extend)
-      anchor = client.shaped().hit(x, y + scroll);
+      anchor = client.shaped().hit(x + across, y + scroll);
     else if (!anchor)
       anchor = client.selection().first;
   }
   if (!captured || !anchor)
     return;
-  auto pos = client.shaped().hit(x, std::max(0.f, y + scroll));
+  auto pos = client.shaped().hit(x + across, std::max(0.f, y + scroll));
   client.select({std::min(pos, *anchor), std::max(pos, *anchor)});
   if (kind == Kind::up)
     captured = false;
@@ -240,6 +257,7 @@ std::vector<gpui::Rect> Input::decorations() const {
     if (first >= last)
       continue;
     for (auto box : client.shaped().selection(first, last)) {
+      box.x -= across;
       box.y += box.h - scroll - 1;
       box.h = 1;
       out.push_back(box);

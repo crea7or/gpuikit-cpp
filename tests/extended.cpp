@@ -435,9 +435,11 @@ void interaction() {
     REQUIRE(state == Check::on);
     ++changes;
   };
-  REQUIRE(check.handle(key(32)) && changes == 1);
+  // GPUI sends an activation when the key is released.
+  REQUIRE(!check.handle(key(32)) && !changes);
+  REQUIRE(check.handle({Kind::activate}) && changes == 1);
   check.disabled = true;
-  REQUIRE(!check.handle(key(13)));
+  REQUIRE(!check.handle({Kind::activate}));
   Choices tabs(ChoiceMode::tabs);
   tabs.reset({{1, "One", false, control_case::first_panel},
               {2, "Two", true, control_case::second_panel},
