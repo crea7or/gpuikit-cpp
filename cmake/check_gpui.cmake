@@ -1,0 +1,15 @@
+# The original and recreated GPUI releases share a version number. Check the
+# selected target's headers so an unrelated SDK on the search path cannot pass.
+function(gpui_kit_check_gpui result)
+  get_target_property(dirs gpui::gpui INTERFACE_INCLUDE_DIRECTORIES)
+  foreach(dir IN LISTS dirs)
+    if(dir MATCHES "^[$]<BUILD_INTERFACE:(.*)>$")
+      set(dir "${CMAKE_MATCH_1}")
+    endif()
+    if(EXISTS "${dir}/gpui/capture.h")
+      set(${result} TRUE PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
+  set(${result} FALSE PARENT_SCOPE)
+endfunction()

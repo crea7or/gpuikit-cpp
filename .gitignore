@@ -1,0 +1,29 @@
+/internal/
+/plans/
+
+# Local builds and packaging
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+/install/
+/consumer-*/
+/CMakeUserPresets.json
+/.vs/
+/.cache/
+/compile_commands.json
+/CMakeCache.txt
+/CMakeFiles/
+/Testing/
+/cmake_install.cmake
+/install_manifest.txt
+/CTestTestfile.cmake
+/DartConfiguration.tcl
+/build.ninja
+/.ninja_*
+
+# Test and profiling output
+/*.log
+/*.summary
+*.profraw
+*.profdata

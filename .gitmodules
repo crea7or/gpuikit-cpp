@@ -1,0 +1,3 @@
+[submodule "third_party/gpuic"]
+	path = third_party/gpuic
+	url = https://github.com/crea7or/gpui-cpp.git

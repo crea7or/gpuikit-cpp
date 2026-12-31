@@ -1,0 +1,15 @@
+function(check_case label lines branches total expected)
+  set(report "${CMAKE_CURRENT_BINARY_DIR}/fixture-${label}.json")
+  file(WRITE "${report}" "{\"data\":[{\"totals\":{\"lines\":{\"count\":100,\"covered\":${lines}},\"branches\":{\"count\":${total},\"covered\":${branches}}}}]}")
+  execute_process(COMMAND "${CMAKE_COMMAND}" "-DREPORT=${report}" -P
+    "${CMAKE_CURRENT_LIST_DIR}/../cmake/coverage.cmake"
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+  if((expected AND NOT result EQUAL 0) OR (NOT expected AND result EQUAL 0))
+    message(FATAL_ERROR "Unexpected ${label} result ${result} ${output} ${error}")
+  endif()
+endfunction()
+check_case(boundary 98 93 100 TRUE)
+check_case(lines 97 100 100 FALSE)
+check_case(branches 100 9299 10000 FALSE)
+check_case(empty 100 0 0 FALSE)
+check_case(invalid 100 101 100 FALSE)

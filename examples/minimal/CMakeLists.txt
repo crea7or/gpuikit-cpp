@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.25)
+project(kit_minimal LANGUAGES CXX)
+find_package(gpui_kit 0.0.1 CONFIG REQUIRED)
+message(STATUS "GPUI Kit ${gpui_kit_VERSION_STRING}")
+add_executable(kit_minimal main.cpp)
+set_property(TARGET kit_minimal PROPERTY COMPILE_WARNING_AS_ERROR ON)
+target_link_libraries(kit_minimal PRIVATE gpui_kit::gpui_kit)

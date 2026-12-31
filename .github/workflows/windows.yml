@@ -1,0 +1,74 @@
+name: Windows preview
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 1
+  CTEST_PARALLEL_LEVEL: 1
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build, test, measure coverage and verify both SDK consumers
+        shell: powershell
+        run: ./scripts/preview.ps1
+
+  providers:
+    runs-on: windows-2022
+    strategy:
+      matrix:
+        provider: [parent, sdk]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Verify GPUI integration
+        shell: powershell
+        run: |
+          function Invoke-BuildTool {
+            & ./build.cmd @args
+            if ($LASTEXITCODE) { throw "Command failed $args" }
+          }
+          $options = @('-G','Ninja','-DCMAKE_CXX_COMPILER=clang-cl','-DCMAKE_BUILD_TYPE=Release')
+          ./scripts/check-sources.ps1
+          if ('${{ matrix.provider }}' -eq 'parent') {
+            Invoke-BuildTool cmake -S tests/parent -B check @options -DCMAKE_C_COMPILER=clang-cl -DTAFFY_BUILD_TESTS=ON
+            ./scripts/check-sources.ps1
+          } else {
+            Invoke-BuildTool cmake -S third_party/gpuic -B standalone @options -DBUILD_TESTING=OFF
+            Invoke-BuildTool cmake --build standalone --target gpui
+            Invoke-BuildTool cmake --install standalone --prefix stage
+            Move-Item stage sdk
+            Move-Item third_party/gpuic "$env:RUNNER_TEMP/gpui-unused"
+            $sdk = (Resolve-Path sdk).Path
+            Invoke-BuildTool cmake -S . -B check @options -DCMAKE_C_COMPILER=clang-cl -DTAFFY_BUILD_TESTS=ON -DGPUI_KIT_PROVIDER=PACKAGE "-DCMAKE_PREFIX_PATH=$sdk"
+          }
+          Invoke-BuildTool cmake --build check
+          Invoke-BuildTool ctest --test-dir check --output-on-failure --no-tests=error
+          if ('${{ matrix.provider }}' -eq 'sdk') {
+            Invoke-BuildTool cmake --install check --prefix kit-only
+            ./kit-only/share/gpui_kit/verify-install.ps1 -GpuiPrefix $sdk -Compiler clang-cl
+            Invoke-BuildTool cmake --install check --prefix sdk
+            Move-Item sdk relocated
+            ./tests/package.ps1 -Prefix relocated
+            foreach ($order in 'ON','OFF') {
+              Invoke-BuildTool cmake -S tests/consumer -B client-$order @options "-DGPUI_FIRST=$order" "-DCMAKE_PREFIX_PATH=$pwd/relocated"
+              Invoke-BuildTool cmake --build client-$order
+              & "./client-$order/consumer.exe"
+              if ($LASTEXITCODE) { throw "Consumer failed" }
+            }
+          }

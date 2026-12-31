@@ -1,0 +1,72 @@
+set(check_sources tests/checks.cpp tests/extended.cpp tests/branches.cpp tests/scroll_cases.cpp tests/native_cases.cpp tests/regressions.cpp)
+add_test(NAME kit_coverage_thresholds COMMAND "${CMAKE_COMMAND}" -P "${PROJECT_SOURCE_DIR}/tests/coverage.cmake")
+add_executable(kit_checks ${check_sources})
+target_link_libraries(kit_checks PRIVATE gpui_kit)
+set(kit_groups rust scroll controls rich host layout widgets lifetime transcript interaction mappings branches regressions)
+if(GPUI_WINDOWS)
+  list(APPEND kit_groups flow editing)
+endif()
+foreach(group IN LISTS kit_groups)
+  add_test(NAME kit_${group} COMMAND kit_checks ${group})
+endforeach()
+if(TARGET kit_gallery)
+  add_executable(kit_windows tests/windows.cpp)
+  target_link_libraries(kit_windows PRIVATE gpui_kit ole32 oleaut32 propsys oleacc imm32 uiautomationcore)
+  foreach(mode station automation transfer menu capture atlas atlas-hardware replay mixed-dpi live-ime)
+    add_test(NAME kit_windows_${mode} COMMAND kit_windows ${mode})
+    set_tests_properties(kit_windows_${mode} PROPERTIES TIMEOUT 45)
+  endforeach()
+  set_tests_properties(kit_windows_station kit_windows_mixed-dpi kit_windows_live-ime
+    PROPERTIES SKIP_RETURN_CODE 77 LABELS "desktop")
+  add_test(NAME kit_gallery COMMAND kit_gallery --check)
+  add_test(NAME kit_native COMMAND kit_gallery --native-check)
+  set_tests_properties(kit_native PROPERTIES TIMEOUT 30)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_executable(kit_instrumented EXCLUDE_FROM_ALL ${check_sources} ${sources})
+  target_include_directories(kit_instrumented PRIVATE include "${adapter_include}")
+  target_link_libraries(kit_instrumented PRIVATE gpui::gpui md4c taffy-cpp lunasvg::lunasvg)
+  get_filename_component(bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  find_program(cov llvm-cov HINTS "${bin}")
+  find_program(prof llvm-profdata HINTS "${bin}")
+  if(MSVC)
+    target_compile_options(kit_instrumented PRIVATE /clang:-fprofile-instr-generate /clang:-fcoverage-mapping)
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-resource-dir OUTPUT_VARIABLE resources OUTPUT_STRIP_TRAILING_WHITESPACE)
+    target_link_libraries(kit_instrumented PRIVATE "${resources}/lib/windows/clang_rt.profile-x86_64.lib")
+  else()
+    target_compile_options(kit_instrumented PRIVATE -fprofile-instr-generate -fcoverage-mapping)
+    target_link_options(kit_instrumented PRIVATE -fprofile-instr-generate)
+  endif()
+  add_custom_target(kit_coverage
+    COMMAND ${CMAKE_COMMAND} -E env LLVM_PROFILE_FILE=kit.profraw $<TARGET_FILE:kit_instrumented>
+    COMMAND "${prof}" merge -sparse kit.profraw -o kit.profdata
+    COMMAND "${cov}" report $<TARGET_FILE:kit_instrumented> -instr-profile=kit.profdata "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/include"
+    COMMAND "${cov}" show $<TARGET_FILE:kit_instrumented> -instr-profile=kit.profdata -format=html -output-dir=coverage-html "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/include"
+    COMMAND "${CMAKE_COMMAND}" "-DCOV=${cov}" "-DEXE=$<TARGET_FILE:kit_instrumented>"
+      "-DPROFILE=${CMAKE_CURRENT_BINARY_DIR}/kit.profdata" "-DSOURCE=${PROJECT_SOURCE_DIR}"
+      -P "${PROJECT_SOURCE_DIR}/cmake/coverage.cmake"
+    DEPENDS kit_instrumented VERBATIM)
+else()
+  if(MSVC)
+    set(coverage_c clang-cl)
+    set(coverage_cxx clang-cl)
+  else()
+    set(coverage_c clang)
+    set(coverage_cxx clang++)
+  endif()
+  # Nested coverage must use the same host as the regular build.
+  set(coverage_root "${PROJECT_SOURCE_DIR}")
+  set(coverage_host "-DGPUI_KIT_PROVIDER=${GPUI_KIT_PROVIDER}")
+  if(GPUI_KIT_PROVIDER STREQUAL "TARGET")
+    set(coverage_root "${CMAKE_SOURCE_DIR}")
+  elseif(GPUI_KIT_PROVIDER STREQUAL "PACKAGE")
+    list(APPEND coverage_host "-Dgpui_DIR=${gpui_DIR}")
+  endif()
+  add_custom_target(kit_coverage
+    COMMAND ${CMAKE_COMMAND} -S "${coverage_root}" -B coverage-build -G Ninja -DCMAKE_C_COMPILER=${coverage_c} -DCMAKE_CXX_COMPILER=${coverage_cxx}
+      ${coverage_host} -DBUILD_TESTING=ON "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}" "-DGPUIC_ROOT=${GPUIC_ROOT}" "-DTAFFY_ROOT=${TAFFY_ROOT}" "-DMD4C_ROOT=${MD4C_ROOT}" "-DLUNASVG_ROOT=${LUNASVG_ROOT}"
+    COMMAND ${CMAKE_COMMAND} --build coverage-build --target kit_coverage --parallel 1 VERBATIM)
+endif()
+if(NOT TARGET coverage)
+  add_custom_target(coverage DEPENDS kit_coverage)
+endif()
