@@ -26,6 +26,8 @@ InlineFlow::layout now requires the height of the view and lays out only the vis
 
 Checkbox and Choices no longer react to the Space or Enter press itself. They change on the activation that GPUI sends when the key is released, like Button and Switch. Forward that event if an application passed only key presses. For single-line fields (including passwords) and unwrapped multiline fields drawn with Input::paint or Input::paint_editor, add horizontal_offset to positions passed to the text model directly, as with scroll_offset.
 
+Masked inputs no longer support undo and redo, so an earlier password cannot be restored. Other inputs drop the oldest undo steps once the replaced text exceeds 16 MiB. Large Markdown tables can omit blank cells at the end of short rows.
+
 ## Known limitations
 
 - Windows x64 is the only desktop target in this preview. A subset of the Rust controls and behaviors is covered. Text shaping, wrapping, theme fidelity and accessibility can vary by application and system.

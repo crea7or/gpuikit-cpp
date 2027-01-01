@@ -68,32 +68,67 @@ size_t VisualCarets::step(const gpui::TextLayout& shape, size_t byte, bool right
     --pos;
   return stops[order[pos]];
 }
-Input::Model::Step Input::Model::capture(gpui::TextRange range, size_t length, bool join) {
+void Input::Model::Step::append(Change change) {
+  changes.push_back(std::move(change));
+  restored += changes.back().restore.size();
+}
+Input::Model::Change Input::Model::capture(gpui::TextRange range, size_t length) const {
+  return {range.first, length, remembers ? text().substr(range.first, range.last - range.first) : std::string{}};
+}
+Input::Model::Step Input::Model::prepare(Change change) {
   // Reserve before publication so an allocation failure preserves both stacks.
-  if (join) {
-    auto& changes = history.back().changes;
-    if (changes.size() == changes.capacity())
-      changes.reserve(changes.size() * 2);
-  } else if (cursor == history.capacity() && cursor < history_limit) {
+  if (remembers && cursor == history.capacity() && cursor < history_limit) {
     history.reserve(std::min(history_limit, cursor * 2 + 1));
   }
   Step step{selection(), {}};
-  step.changes.push_back({range.first, length, text().substr(range.first, range.last - range.first)});
+  step.append(std::move(change));
   return step;
 }
-void Input::Model::record(Step step, bool join) {
-  if (join) {
-    history.back().changes.push_back(std::move(step.changes.front()));
+void Input::Model::record(Step step) {
+  if (!remembers)
     return;
+  while (history.size() > cursor) {
+    retained -= history.back().bytes();
+    history.pop_back();
   }
-  history.resize(cursor);
-  if (history.size() == history_limit)
+  if (history.size() == history_limit) {
+    retained -= history.front().bytes();
     history.erase(history.begin());
+  }
   history.push_back(std::move(step));
+  retained += history.back().bytes();
   cursor = history.size();
+  trim();
+}
+// Drop the steps farthest from the current text until the rest fit.
+void Input::Model::trim() noexcept {
+  while (retained > history_bytes) {
+    const auto behind = cursor, ahead = history.size() - cursor;
+    if (std::max(behind, ahead) <= 1)
+      return;
+    const bool oldest = behind >= ahead;
+    const auto step = oldest ? history.begin() : std::prev(history.end());
+    retained -= step->bytes();
+    history.erase(step);
+    if (oldest)
+      --cursor;
+  }
+}
+void Input::Model::forget() {
+  history.clear();
+  retained = 0;
+  cursor = 0;
+  // A pending composition reserved a slot before publishing its text.
+  if (pending)
+    return;
+  std::vector<Step>().swap(history);
+  // The host keeps a snapshot for the current insertion batch.
+  editable(std::nullopt);
+  batching = false;
 }
 void Input::Model::change(std::string value, bool join, gpui::Kind kind) {
   const bool erase = kind != gpui::Kind::input;
+  join = join && remembers;
   if (pending) {
     if (erase) {
       discard();
@@ -124,11 +159,19 @@ void Input::Model::change(std::string value, bool join, gpui::Kind kind) {
       return;
     }
   }
-  auto step = capture(range, value.size(), join);
+  // Extend a group directly without allocating a temporary one-change vector.
+  auto delta = capture(range, value.size());
+  std::optional<Step> step;
+  if (join) {
+    auto& changes = history.back().changes;
+    if (changes.size() == changes.capacity())
+      changes.reserve(changes.size() * 2);
+  } else if (remembers)
+    step = prepare(std::move(delta));
   if (!batching || erase) {
     // Reset host snapshots at explicit selection and deletion boundaries.
     editable(std::nullopt);
-    batching = !erase;
+    batching = !erase && remembers;
     if (batching)
       begin_edit_group();
   }
@@ -140,16 +183,23 @@ void Input::Model::change(std::string value, bool join, gpui::Kind kind) {
     delete_forward();
   // Only insertion batches benefit from retaining the host snapshot.
   // A replacement already owns the erased bytes in the inverse change.
-  if (range.first != range.last) {
+  if (range.first != range.last || !remembers) {
     editable(std::nullopt);
     batching = false;
   }
-  record(std::move(step), join);
+  if (join) {
+    auto& group = history.back();
+    const auto before = group.bytes();
+    group.append(std::move(delta));
+    retained += group.bytes() - before;
+    trim();
+  } else if (step)
+    record(std::move(*step));
 }
 void Input::Model::compose(std::optional<gpui::TextRange> units, std::string value, gpui::TextRange relative) {
   const auto length = value.size();
   if (!pending) {
-    auto step = capture(units ? from_utf16(*units) : selection(), length, false);
+    auto step = prepare(capture(units ? from_utf16(*units) : selection(), length));
     editable(std::nullopt);
     batching = false;
     replace_and_mark(units, std::move(value), relative);
@@ -164,7 +214,7 @@ void Input::Model::compose(std::optional<gpui::TextRange> units, std::string val
 void Input::Model::finish() {
   unmark();
   editable(std::nullopt);
-  record(std::move(*pending), false);
+  record(std::move(*pending));
   pending.reset();
 }
 bool Input::Model::replay(bool forward) {
@@ -181,13 +231,15 @@ bool Input::Model::replay(bool forward) {
   // Replay raw bytes in reverse. An insertion can join adjacent graphemes,
   // so intermediate offsets need not be valid caret stops.
   for (const auto& patch : std::views::reverse(step.changes)) {
-    inverse.changes.push_back({patch.at, patch.restore.size(), updated.substr(patch.at, patch.count)});
+    inverse.append({patch.at, patch.restore.size(), updated.substr(patch.at, patch.count)});
     updated.replace(patch.at, patch.count, patch.restore);
   }
   reset(std::move(updated));
   choose(step.selected);
+  retained = retained - step.bytes() + inverse.bytes();
   step = std::move(inverse);
   cursor = forward ? cursor + 1 : cursor - 1;
+  trim();
   return true;
 }
 void Input::edit(const gpui::Event& e) {
@@ -202,6 +254,7 @@ void Input::edit(const gpui::Event& e) {
   filter_line_breaks(value);
   client.change(std::move(value), continuing, e.kind);
   visual.clear();
+  visual_pin.reset();
   anchor.reset();
   desired.reset();
   upstream = false;

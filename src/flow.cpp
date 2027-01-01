@@ -151,10 +151,11 @@ void InlineFlow::restyle(float width, TextViewStyle next) {
   view.pending = view.paragraphs.size();
   view.cursor = 0;
 }
-void InlineFlow::layout(gpui::LayoutCache& cache, float width, float height, TextViewStyle next) {
+void InlineFlow::layout(LayoutSource cache, float width, float height, TextViewStyle next) {
   if (!(width > 0 && height > 0 && next.size > 0 && next.size + next.line_gap > 0) ||
       !std::isfinite(width + next.size) || !std::isfinite(next.size * line_ratio + next.line_gap))
     throw std::invalid_argument("flow size");
+  const auto previous_live = view.live.size();
   const bool restyled = !view.runs || view.width != width || view.style.size != next.size ||
                         view.style.rtl != next.rtl || view.style.line_gap != next.line_gap;
   if (restyled) {
@@ -224,8 +225,11 @@ void InlineFlow::layout(gpui::LayoutCache& cache, float width, float height, Tex
   }
   view.style = next;
   resized.clear();
+  constexpr size_t shrink_factor = 4;
+  if (previous_live > shrink_factor * view.live.size())
+    cache.trim(view.live.size());
 }
-void InlineFlow::lay(gpui::LayoutCache& cache, size_t i) {
+void InlineFlow::lay(LayoutSource cache, size_t i) {
   auto& p = view.paragraphs[i];
   if (p.pieces)
     return;
@@ -340,7 +344,7 @@ void InlineFlow::trim() {
 }
 // Give everything in view an exact layout, so that no estimate is painted.
 // Returns the distance that the view moved up to stay inside the document.
-double InlineFlow::fill(gpui::LayoutCache& cache) {
+double InlineFlow::fill(LayoutSource cache) {
   const auto& all = view.paragraphs;
   auto& place = view.place;
   double moved = 0;
@@ -379,7 +383,7 @@ double InlineFlow::fill(gpui::LayoutCache& cache) {
   trim();
   return moved;
 }
-size_t InlineFlow::measure(gpui::LayoutCache& cache, size_t budget) {
+size_t InlineFlow::measure(LayoutSource cache, size_t budget) {
   if (!view.runs)
     return view.pending;
   for (; budget && view.pending && view.cursor < view.paragraphs.size(); ++view.cursor) {
@@ -402,7 +406,7 @@ float InlineFlow::height() const {
 double InlineFlow::offset() const {
   return view.prefix(view.place.anchor) + view.place.within;
 }
-double InlineFlow::scroll(gpui::LayoutCache& cache, double delta) {
+double InlineFlow::scroll(LayoutSource cache, double delta) {
   if (!std::isfinite(delta))
     throw std::invalid_argument("scroll");
   auto& place = view.place;
@@ -439,7 +443,7 @@ double InlineFlow::scroll(gpui::LayoutCache& cache, double delta) {
     return delta > 0 ? std::min(delta, moved) : unused;
   });
 }
-void InlineFlow::scroll_to(gpui::LayoutCache& cache, double y) {
+void InlineFlow::scroll_to(LayoutSource cache, double y) {
   if (!std::isfinite(y))
     throw std::invalid_argument("scroll");
   auto& place = view.place;
@@ -454,7 +458,7 @@ void InlineFlow::scroll_to(gpui::LayoutCache& cache, double y) {
     fill(cache);
   });
 }
-gpui::Rect InlineFlow::reveal(gpui::LayoutCache& cache, size_t byte) {
+gpui::Rect InlineFlow::reveal(LayoutSource cache, size_t byte) {
   if (byte > doc->display.size())
     throw std::out_of_range("caret");
   auto& place = view.place;

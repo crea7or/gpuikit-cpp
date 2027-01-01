@@ -1,7 +1,7 @@
 set(check_sources tests/checks.cpp tests/extended.cpp tests/branches.cpp tests/scroll_cases.cpp tests/native_cases.cpp tests/regressions.cpp)
 add_test(NAME kit_coverage_thresholds COMMAND "${CMAKE_COMMAND}" -P "${PROJECT_SOURCE_DIR}/tests/coverage.cmake")
 add_executable(kit_checks ${check_sources})
-target_link_libraries(kit_checks PRIVATE gpui_kit)
+target_link_libraries(kit_checks PRIVATE gpui_kit md4c)
 set(kit_groups rust scroll controls rich host layout widgets lifetime transcript interaction mappings branches regressions)
 if(GPUI_WINDOWS)
   list(APPEND kit_groups flow editing)

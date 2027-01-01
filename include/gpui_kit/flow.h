@@ -1,4 +1,5 @@
 #pragma once
+#include <gpui_kit/cache.h>
 #include <gpui_kit/scroll.h>
 #include <gpui_kit/text.h>
 
@@ -93,8 +94,8 @@ class InlineFlow {
 
   void restyle(float width, TextViewStyle);
   void hold();
-  void lay(gpui::LayoutCache&, size_t index);
-  double fill(gpui::LayoutCache&);
+  void lay(LayoutSource, size_t index);
+  double fill(LayoutSource);
   void trim();
   bool near_view(size_t index) const;
   size_t paragraph(size_t byte) const;
@@ -110,22 +111,22 @@ class InlineFlow {
   InlineFlow& operator=(const InlineFlow&) = delete;
   // Lay out the paragraphs in a view of this height. The first visible
   // paragraph stays in place when the width or the style changes.
-  void layout(gpui::LayoutCache&, float width, float height, TextViewStyle = {});
+  void layout(LayoutSource, float width, float height, TextViewStyle = {});
   // Lay out everything, for a flow inside a list that needs the exact height.
-  void layout_all(gpui::LayoutCache& cache, float width, TextViewStyle next = {}) {
+  void layout_all(LayoutSource cache, float width, TextViewStyle next = {}) {
     layout(cache, width, std::numeric_limits<float>::infinity(), next);
   }
   // Replace up to budget estimates by exact heights without moving the view.
   // Returns the number of estimates left.
-  size_t measure(gpui::LayoutCache&, size_t budget);
+  size_t measure(LayoutSource, size_t budget);
   bool settled() const { return view.pending == 0; }
   float height() const;
   double offset() const;
   // Returns the part of the movement that the document could not use.
-  double scroll(gpui::LayoutCache&, double delta);
-  void scroll_to(gpui::LayoutCache&, double offset);
+  double scroll(LayoutSource, double delta);
+  void scroll_to(LayoutSource, double offset);
   // Scroll as little as needed to show a caret, and return its place.
-  gpui::Rect reveal(gpui::LayoutCache&, size_t byte);
+  gpui::Rect reveal(LayoutSource, size_t byte);
   // Scroll wide code and tables horizontally.
   double wheel(double delta) { return horizontal.wheel(delta); }
   double horizontal_offset() const { return horizontal.offset(); }
@@ -159,9 +160,11 @@ class Highlighter {
                std::weak_ptr<void>,
                uint64_t revision,
                uint64_t theme,
-               std::string language,
-               std::string source,
+               std::string_view language,
+               std::string_view source,
                Callback);
+  CacheStats stats() const;
+  void clear_cache();
   void cancel(gpui::Id);
   size_t dispatch();
 };

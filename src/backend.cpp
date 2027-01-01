@@ -4,6 +4,7 @@
 #include <unordered_set>
 
 #include <adapter.hpp>
+#include "cache_store.h"
 namespace gpui_kit {
 namespace {
 constexpr auto unwrapped_width = 100000;
@@ -12,21 +13,33 @@ constexpr auto layout_cache_entries = 8;
 
 struct LayoutTree::Impl {
   gpui::detail::TaffyAdapter adapter;
+  detail::Demand demand;
 };
+void LayoutTree::clear() {
+  impl = std::make_unique<Impl>();
+}
 LayoutTree::LayoutTree() : impl(std::make_unique<Impl>()) {}
 LayoutTree::~LayoutTree() = default;
 gpui::Scene LayoutTree::compose(gpui::Layout& root, float width, float height, float scale) {
   try {
     std::unordered_set<gpui::Id> ids;
+    size_t nodes = 0;
     auto visit = [&](auto& self, const gpui::Layout& node) -> void {
+      ++nodes;
       if (node.element && node.element->id && !ids.insert(node.element->id).second)
         throw std::invalid_argument("duplicate layout id");
       for (const auto& child : node.children)
         self(self, child);
     };
     visit(visit, root);
+    constexpr size_t retained_nodes = 4096;
+    if (impl->demand.smaller(nodes))
+      clear();
     impl->adapter.compute(root, width, scale);
-    return root.compose_bounds(width, height);
+    auto scene = root.compose_bounds(width, height);
+    if (nodes > retained_nodes)
+      clear();
+    return scene;
   } catch (...) {
     impl = std::make_unique<Impl>();
     throw;
@@ -34,7 +47,7 @@ gpui::Scene LayoutTree::compose(gpui::Layout& root, float width, float height, f
 }
 gpui::Layout text_leaf(gpui::TextSystem& system, gpui::Element e) {
   gpui::Layout node;
-  auto shape = [cache = std::make_shared<gpui::LayoutCache>(system, layout_cache_entries),
+  auto shape = [cache = std::make_shared<TextCache>(system, layout_cache_entries),
                 s = e.text,
                 size = e.fontSize,
                 runs = e.runs,

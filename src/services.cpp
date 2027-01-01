@@ -1,4 +1,5 @@
 #include <gpui_kit/flow.h>
+#include "cache_store.h"
 
 #include <condition_variable>
 #include <deque>
@@ -17,12 +18,17 @@ struct Highlighter::Impl {
     std::string language, source;
     bool operator==(const Key&) const = default;
   };
+  using Result = std::shared_ptr<const std::vector<HighlightSpan>>;
+  struct Cached {
+    Key key;
+    Result result;
+  };
   struct Work {
     gpui::Id id;
     std::weak_ptr<void> owner;
     uint64_t ticket;
     Key key;
-    std::vector<HighlightSpan> result;
+    Result result;
   };
   // Callbacks can own UI objects. They never reach the worker, and stale ones
   // are destroyed on the calling thread after the lock is released.
@@ -35,12 +41,13 @@ struct Highlighter::Impl {
   std::condition_variable_any ready;
   std::deque<Work> pending, completed;
   Requests current;
-  std::deque<std::pair<Key, std::vector<HighlightSpan>>> cache;
+  static constexpr size_t byte_limit = 6 * 1024 * 1024;
+  detail::Store<Cached> cache;
   size_t capacity;
   uint64_t serial = 0;
   std::jthread worker;
   explicit Impl(size_t n)
-      : capacity(n), worker([this](std::stop_token stop) {
+      : cache(n, byte_limit), capacity(n), worker([this](std::stop_token stop) {
           while (!stop.stop_requested()) {
             std::unique_lock lock(mutex);
             if (!ready.wait(lock, stop, [&] {
@@ -51,25 +58,23 @@ struct Highlighter::Impl {
             pending.pop_front();
             lock.unlock();
             if (!work.owner.expired()) {
-              auto hit = std::find_if(cache.begin(), cache.end(), [&](auto& entry) {
-                return entry.first == work.key;
-              });
-              if (hit != cache.end())
-                work.result = hit->second;
-              else {
-                auto start = std::chrono::steady_clock::now();
-                work.result = highlight(work.key.language, work.key.source);
-                if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(work_budget_ms))
-                  work.result.clear();
-                cache.emplace_front(work.key, work.result);
-                if (cache.size() > capacity)
-                  cache.pop_back();
-              }
+              auto start = std::chrono::steady_clock::now();
+              auto spans = highlight(work.key.language, work.key.source);
+              if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(work_budget_ms))
+                spans.clear();
+              spans.shrink_to_fit();
+              work.result = std::make_shared<const std::vector<HighlightSpan>>(std::move(spans));
             }
             lock.lock();
             auto it = current.find(work.id);
-            if (it != current.end() && it->second.ticket == work.ticket)
+            if (it != current.end() && it->second.ticket == work.ticket) {
+              if (work.result) {
+                const auto cost = sizeof(Cached) + work.key.source.capacity() + work.key.language.capacity() +
+                                  work.result->capacity() * sizeof(HighlightSpan);
+                cache.insert({std::move(work.key), work.result}, cost);
+              }
               completed.push_back(std::move(work));
+            }
           }
         }) {}
   // The caller must destroy the returned request without holding the mutex.
@@ -88,8 +93,8 @@ bool Highlighter::request(gpui::Id id,
                           std::weak_ptr<void> owner,
                           uint64_t revision,
                           uint64_t theme,
-                          std::string language,
-                          std::string source,
+                          std::string_view language,
+                          std::string_view source,
                           Callback callback) {
   auto& p = *impl;
   Impl::Requests::node_type stale;
@@ -99,10 +104,26 @@ bool Highlighter::request(gpui::Id id,
       language.size() > max_language_bytes)
     return false;
   auto ticket = ++p.serial;
-  p.pending.push_back({id, owner, ticket, {revision, theme, std::move(language), std::move(source)}, {}});
+  const auto* hit = p.cache.find([&](const auto& item) {
+    return item.key.revision == revision && item.key.theme == theme && item.key.language == language &&
+           item.key.source == source;
+  });
+  if (hit)
+    p.completed.push_back({id, owner, ticket, {}, hit->result});
+  else
+    p.pending.push_back({id, owner, ticket, {revision, theme, std::string(language), std::string(source)}, {}});
   p.current.emplace(id, Impl::Request{ticket, std::move(callback)});
-  p.ready.notify_one();
+  if (!hit)
+    p.ready.notify_one();
   return true;
+}
+CacheStats Highlighter::stats() const {
+  std::lock_guard lock(impl->mutex);
+  return impl->cache.snapshot();
+}
+void Highlighter::clear_cache() {
+  std::lock_guard lock(impl->mutex);
+  impl->cache.trim(0);
 }
 void Highlighter::cancel(gpui::Id id) {
   Impl::Requests::node_type stale;
@@ -122,7 +143,7 @@ size_t Highlighter::dispatch() {
     auto request = state->current.extract(work.id);
     lock.unlock();
     if (auto owner = work.owner.lock()) {
-      request.mapped().callback(work.result);
+      request.mapped().callback(*work.result);
       ++count;
     }
   }

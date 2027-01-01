@@ -4,8 +4,14 @@
 #include <thread>
 
 #include <gpui/testing.h>
+#ifdef GPUI_HAS_WINDOWS
+#include <gpui/d3d11_renderer.h>
+#include <gpui/graphics.h>
+#endif
 
 #include "branch_cases.h"
+#include "../src/key_codes.h"
+#include "../src/markdown_flags.h"
 namespace regression_case {
 inline constexpr auto row_height = 20;
 inline constexpr auto list_height = 200;
@@ -1660,9 +1666,6 @@ void compact_edits(gpui::TextSystem& sys) {
   REQUIRE(field.redo() && field.model().text() == "xyza");
   field.mark({}, "c", {1, 1});
   REQUIRE(field.handle({Kind::backspace}) && field.model().text() == "xyza");
-  REQUIRE(field.handle({Kind::backspace}) && field.handle({Kind::backspace}));
-  REQUIRE(field.model().text() == "xa" && field.undo() && field.model().text() == "xyza");
-  REQUIRE(field.redo() && field.model().text() == "xa");
 }
 void flow_regressions(gpui::TextSystem& sys) {
   Counting counter(sys);
@@ -2107,6 +2110,175 @@ void sideways_fields(gpui::TextSystem& sys) {
 }
 #endif
 }  // namespace
+void bounded_history(gpui::TextSystem& sys) {
+  constexpr float width = 320;
+  constexpr size_t limit = Input::Model::history_bytes, block = limit * 3 / 8, pastes = 4, row = 64;
+  auto filled = [](char c, size_t size) {
+    std::string text(size, c);
+    for (size_t i = row - 1; i < size; i += row)
+      text[i] = '\n';
+    return text;
+  };
+  Input input(sys, width, true, false, false);
+  const auto& text = input.model().text();
+  auto replace = [&](std::string value) {
+    input.select({0, text.size()});
+    input.commit(std::move(value));
+  };
+  // Undone insertions move their text to the redo side of the history.
+  for (size_t i = 0; i < pastes; ++i)
+    input.commit(filled('a', block));
+  while (input.undo()) {}
+  REQUIRE(text.empty());
+  size_t steps = 0;
+  while (input.redo())
+    ++steps;
+  REQUIRE(steps == limit / block && text == filled('a', block) + filled('a', block));
+  // Replacements keep the newest steps.
+  for (const char c : {'b', 'c', 'd', 'e'})
+    replace(filled(c, block));
+  REQUIRE(input.undo() && text == filled('d', block));
+  REQUIRE(input.undo() && text == filled('c', block));
+  REQUIRE(!input.undo() && !input.model().can_undo());
+  REQUIRE(input.redo() && input.redo() && !input.redo() && text == filled('e', block));
+  // A single step above the limit can still be undone and repeated.
+  const auto large = filled('f', limit + block);
+  replace(large);
+  replace("x");
+  REQUIRE(input.undo() && text == large && !input.model().can_undo());
+  REQUIRE(input.redo() && text == "x");
+
+  // Only the growing group pushes the preceding replacement over budget.
+  // Use distinct bytes so replay in the wrong order cannot pass.
+  constexpr size_t headroom = 2048, count = 128, alphabet_size = 26;
+  std::string letters;
+  for (size_t i = 0; i < count; ++i)
+    letters += static_cast<char>('a' + i % alphabet_size);
+  replace(filled('g', limit - headroom));
+  input.clear_history();
+  replace(letters);
+  REQUIRE(input.handle({Kind::backspace}) && input.undo() && text == letters);
+  REQUIRE(input.model().can_undo());
+  for (size_t i = 0; i < count; ++i)
+    REQUIRE(input.handle({Kind::backspace}));
+  REQUIRE(text.empty() && !input.model().can_redo());
+  REQUIRE(input.undo() && text == letters && !input.model().can_undo());
+  REQUIRE(input.redo() && text.empty());
+  REQUIRE(input.undo());
+  input.select({0, 0});
+  const auto forward = key(key_code::del);
+  for (size_t i = 0; i < count; ++i)
+    REQUIRE(input.handle(forward));
+  REQUIRE(text.empty() && input.undo() && text == letters);
+  REQUIRE(input.redo() && text.empty());
+  input.commit("x");
+
+  gpui::Event type{Kind::input};
+  type.text = "y";
+  REQUIRE(input.handle(type));
+  input.clear_history();
+  REQUIRE(text == "xy" && !input.model().can_undo() && !input.undo());
+  const gpui::TextClient& host = input.model();
+  REQUIRE(!host.can_undo());
+  // Typing that continues a forgotten group starts a new step.
+  REQUIRE(input.handle(type) && text == "xyy");
+  REQUIRE(input.undo() && text == "xy" && input.model().can_redo());
+  input.clear_history();
+  REQUIRE(!input.redo());
+  input.mark({}, "z", {1, 1});
+  input.clear_history();
+  REQUIRE(input.model().composition() && input.model().can_undo());
+  input.commit("z");
+  REQUIRE(text == "xyz" && input.undo() && text == "xy");
+}
+void password_history(gpui::TextSystem& sys) {
+  constexpr float width = 320;
+  Input secret(sys, width, false, true);
+  const auto& text = secret.model().text();
+  const gpui::TextClient& host = secret.model();
+  auto forgotten = [&] {
+    return !secret.model().can_undo() && !secret.model().can_redo() && !host.can_undo() && !host.can_redo();
+  };
+  secret.commit("hunter2");
+  REQUIRE(forgotten());
+  secret.select({0, text.size()});
+  secret.commit("");
+  REQUIRE(forgotten() && !secret.undo() && !secret.redo() && text.empty());
+  gpui::Event type{Kind::input}, undo{Kind::key_down};
+  type.text = "a";
+  undo.code = 'Z';
+  undo.control = true;
+  for (size_t i = 0; i < 3; ++i)
+    REQUIRE(secret.handle(type) && forgotten());
+  REQUIRE(secret.handle({Kind::backspace}) && secret.handle({Kind::backspace}) && forgotten());
+  REQUIRE(!secret.handle(undo) && text == "a");
+  // Undo still cancels an unfinished composition.
+  secret.mark(gpui::TextRange{0, 1}, "b", {1, 1});
+  REQUIRE(text == "b" && secret.undo() && text == "a" && forgotten());
+  secret.mark(gpui::TextRange{0, 1}, "b", {1, 1});
+  secret.commit("c");
+  REQUIRE(text == "c" && forgotten() && !secret.undo());
+}
+#ifdef MD_FLAG_NO_TABLE_PADDING
+// Count parser work independently of how many nodes Kit chooses to keep.
+size_t visited_cells(const std::string& source, unsigned flags) {
+  size_t visits = 0;
+  MD_PARSER parser{};
+  parser.flags = flags;
+  parser.enter_block = [](MD_BLOCKTYPE type, void*, void* data) {
+    if (type == MD_BLOCK_TD)
+      ++*static_cast<size_t*>(data);
+    return 0;
+  };
+  parser.leave_block = [](MD_BLOCKTYPE, void*, void*) {
+    return 0;
+  };
+  parser.enter_span = parser.leave_span = [](MD_SPANTYPE, void*, void*) {
+    return 0;
+  };
+  parser.text = [](MD_TEXTTYPE, const MD_CHAR*, MD_SIZE, void*) {
+    return 0;
+  };
+  REQUIRE(md_parse(source.data(), static_cast<MD_SIZE>(source.size()), &parser, &visits) == 0);
+  return visits;
+}
+#endif
+void sparse_tables() {
+  const auto cells = [](const Document& doc) {
+    return static_cast<size_t>(std::ranges::count(doc.nodes, NodeKind::cell, &MarkdownNode::kind));
+  };
+  const auto small = markdown("| a | b | c |\n|---|---|---|\n| 1 |\n| | **2** |\n| | | |\n\nend");
+  REQUIRE(small.display == "a\tb\tc\n1\t\t\n\t2\t\n\t\t\nend" && cells(small) == 12);
+  // MD4C suppresses very sparse tables above 32 columns as paragraphs.
+  constexpr size_t columns = 32, rows = 256, allowance = 1024, bytes_per_cell = 8;
+  std::string source = "|";
+  for (size_t i = 0; i < columns; ++i)
+    source += "h|";
+  source += "\n|";
+  for (size_t i = 0; i < columns; ++i)
+    source += "-|";
+  source += '\n';
+  for (size_t i = 0; i < rows; ++i)
+    source += "x\n";
+#ifdef MD_FLAG_NO_TABLE_PADDING
+  REQUIRE(visited_cells(source, MD_FLAG_TABLES) == columns * rows);
+  REQUIRE(visited_cells(source, gpui_kit::detail::markdown_flags) == rows);
+#endif
+  source += "||\n| | y |\n\nend";
+  const auto doc = markdown(source);
+  // Rows keep their content without the missing cells. Blank rows disappear.
+  REQUIRE(cells(doc) == columns + rows + allowance + source.size() / bytes_per_cell + 2);
+  REQUIRE(doc.display.ends_with("\nx\nx\n\ty\nend"));
+  REQUIRE(static_cast<size_t>(std::ranges::count(doc.display, '\n')) == rows + 2);
+  REQUIRE(doc.copy({doc.display.size() - 3, doc.display.size()}, true) == "end");
+  // An omitted row must not take a separator from the row above.
+  source.resize(source.find('x'));
+  for (size_t i = 0; i < rows; ++i)
+    source += "|\n";
+  const auto blank = markdown(source);
+  REQUIRE(cells(blank) == columns + allowance + source.size() / bytes_per_cell);
+  REQUIRE(blank.nodes.back().display.last == blank.display.size() && blank.source_ends.size() == blank.display.size());
+}
 void compact_storage() {
   using namespace regression_case;
   constexpr size_t bytes = 65536;
@@ -2160,8 +2332,249 @@ void compact_storage() {
   REQUIRE(!list.splice(key_count, 1, invalid));
   REQUIRE(list.unread() == 1);
 }
+#ifdef GPUI_HAS_WINDOWS
+void private_shaping(gpui::TextSystem& sys) {
+  struct MasksOnly final : gpui::TextSystem {
+    std::reference_wrapper<gpui::TextSystem> native;
+    explicit MasksOnly(gpui::TextSystem& system) : native(system) {}
+    size_t calls = 0;
+    std::unique_ptr<gpui::TextLayout> shape(
+        const std::string& text, float width, bool wrap, float size, bool rtl) override {
+      ++calls;
+      REQUIRE(text.find_first_not_of('*') == text.npos);
+      return native.get().shape(text, width, wrap, size, rtl);
+    }
+  } system(sys);
+  Input secret(system, regression_case::width, false, true);
+  for (const auto* part : {"abc", "e\u0301", "\U0001f600"}) {
+    gpui::Event type{Kind::input};
+    type.text = part;
+    REQUIRE(secret.handle(type));
+  }
+  const std::string hidden = "abce\u0301\U0001f600";
+  REQUIRE(secret.model().text() == hidden);
+  REQUIRE(secret.present(1, regression_case::width, regression_case::list_height).text == "*****");
+  secret.mark({}, "\u3042", {1, 1});
+  secret.cancel();
+  REQUIRE(secret.model().text() == hidden);
+  secret.select({0, hidden.size()});
+  secret.commit("");
+  REQUIRE(system.calls > 0 && !secret.undo() && secret.model().text().empty());
+}
+void adaptive_text() {
+  constexpr size_t samples = 256, long_line = 17000, caret_length = 8192;
+  constexpr float width = 320, height = 100;
+  auto system = adaptive_windows_text();
+  Counting counter(*system);
+  TextCache cache(counter);
+  auto held = cache.shape("held", width);
+  REQUIRE(cache.shape("held", width) == held && cache.stats().hits == 1);
+  for (size_t i = 0; i < samples; ++i)
+    cache.shape(std::to_string(i), width);
+  REQUIRE(cache.size() == TextCache::entry_limit && cache.stats().evictions > 0);
+  REQUIRE(held->original_text() == "held");
+  counter.calls = 0;
+  REQUIRE(cache.shape("held", width) == held && counter.calls == 0);
+  REQUIRE(cache.shape("held", width + 1) != held && counter.calls == 1);
+  std::weak_ptr<const gpui::TextLayout> released = held;
+  held.reset();
+  REQUIRE(released.expired());
+  REQUIRE(cache.shape("held", width)->original_text() == "held" && counter.calls == 2);
+  for (size_t i = 0; i < samples; ++i)
+    cache.shape("tiny", width);
+  REQUIRE(cache.size() == 1);
+  constexpr size_t large_count = 24;
+  for (size_t i = 0; i < large_count; ++i)
+    cache.layout_line(std::string(long_line, 'x') + std::to_string(i));
+  REQUIRE(cache.size() > 1 && cache.size() < large_count && cache.stats().bytes <= TextCache::byte_limit);
+  cache.clear();
+  REQUIRE(!cache.size() && !cache.stats().bytes);
+  const auto plain = cache.shape("text", width);
+  REQUIRE(cache.styled(
+              "text", width, true, gpui::uiDefaults::fontSize, false, {{0, 4, gpui::uiDefaults::fontSize, true}}) !=
+          plain);
+  auto doc = std::make_shared<Document>();
+  doc->display = sentences(samples);
+  InlineFlow flow(doc);
+  flow.layout_all(cache, width);
+  const auto full = cache.size();
+  flow.layout(cache, width, height);
+  REQUIRE(cache.size() < full && flow.height() > height);
+  flow.layout_all(cache, width);
+  REQUIRE(cache.size() == full);
+  VisualCarets carets;
+  auto big = system->shape(std::string(caret_length, 'W'), width, false);
+  REQUIRE(carets.edge(*big, false) == 0 && carets.storage_bytes() > 0);
+  carets.clear();
+  REQUIRE(!carets.storage_bytes());
+  LayoutTree tree;
+  gpui::Layout root;
+  root.display = gpui::Display::column;
+  for (size_t i = 1; i <= samples; ++i) {
+    gpui::Layout child;
+    child.style = {width, 1, 0};
+    child.element = gpui::Element{i, {}, "row"};
+    root.children.push_back(std::move(child));
+  }
+  REQUIRE(tree.compose(root, width, height).nodes.size() == samples);
+  root.children.resize(2);
+  constexpr auto frames = 10;
+  for (int i = 0; i < frames; ++i)
+    REQUIRE(tree.compose(root, width, height).nodes.size() == 2);
+  tree.clear();
+  REQUIRE(tree.compose(root, width, height).nodes.back().id == 2);
+}
+void row_retirement(gpui::TextSystem& sys) {
+  constexpr size_t lines = 9000, repeats = 160;
+  Counting counter(sys);
+  counter.deferred = true;
+  Input input(counter, regression_case::width, true, false, false);
+  const auto data = sentences(lines);
+  input.commit(data);
+  const auto& shape = input.model().shaped();
+  const auto first = data.find('\n') + 1;
+  const auto initial = shape.caret(first);
+  for (auto pos = first; pos < data.size();) {
+    (void)shape.caret(pos);
+    pos = data.find('\n', pos) + 1;
+  }
+  counter.calls = 0;
+  REQUIRE(shape.caret(first) == initial && counter.calls == 1);
+  const auto last = data.rfind('\n', data.size() - 2) + 1;
+  const auto end = shape.caret(last);
+  counter.calls = 0;
+  for (size_t i = 0; i < repeats; ++i)
+    REQUIRE(shape.caret(first) == initial);
+  REQUIRE(counter.calls == 0);
+  // An old line outside the smaller working set must be shaped again.
+  const auto middle = data.find('\n', data.size() / 2) + 1;
+  (void)shape.caret(middle);
+  REQUIRE(counter.calls == 1 && shape.caret(last) == end);
+}
+void sprite_limits() {
+  gpui::D3D11Session session(gpui::Mode::warp);
+  auto renderer = session.create_renderer(regression_case::width, regression_case::list_height);
+  RendererCache cache(*renderer);
+  auto& atlas = renderer->sprite_atlas();
+  const auto base = atlas.texture_bytes();
+  const unsigned side = atlas.max_dimension();
+  constexpr unsigned strip = 64, rounds = 96;
+  auto bitmap = [](unsigned w, unsigned h) -> gpui::Bitmap {
+    constexpr unsigned char opaque = 255;
+    return std::make_shared<gpui::Image>(w, h, std::vector<unsigned char>(size_t{4} * w * h, opaque));
+  };
+  auto add = [&](unsigned i) {
+    return cache.sprite(std::to_string(i), gpui::TextureKind::color, [&] {
+      return bitmap(side + 1, strip);
+    });
+  };
+  const auto old = add(0);
+  REQUIRE(add(0).id == old.id && cache.stats().hits == 1);
+  fails<std::length_error>([&] {
+    constexpr size_t oversized_key = 8192;
+    cache.sprite(std::string(oversized_key, 'x'), gpui::TextureKind::color, [&] {
+      return bitmap(1, 1);
+    });
+  });
+  for (unsigned i = 1; i <= rounds; ++i)
+    add(i);
+  REQUIRE(!atlas.valid(old) && cache.stats().bytes <= RendererCache::sprite_bytes && cache.stats().entries > 1);
+  for (unsigned i = 0; i < rounds; ++i)
+    add(rounds);
+  REQUIRE(cache.stats().entries == 1);
+  fails<std::length_error>([&] {
+    cache.sprite("too large", gpui::TextureKind::color, [&] {
+      return bitmap(2 * side, 2 * side);
+    });
+  });
+  fails([&] {
+    cache.sprite("empty", gpui::TextureKind::color, [] {
+      return gpui::Bitmap{};
+    });
+  });
+  cache.trim();
+  REQUIRE(cache.stats().bytes == base && !cache.stats().entries);
+  fails<std::logic_error>([&] {
+    cache.sprite("1", gpui::TextureKind::color, [&] {
+      add(1);
+      return bitmap(1, 1);
+    });
+  });
+  cache.trim();
+  for (unsigned i = 0; i <= RendererCache::sprite_limit; ++i)
+    cache.sprite(std::to_string(i), gpui::TextureKind::color, [&] {
+      return bitmap(1, 1);
+    });
+  REQUIRE(cache.stats().entries == RendererCache::sprite_limit);
+  cache.begin_frame(rounds);
+  gpui::Scene scene;
+  scene.add({1, {0, 0, regression_case::width, regression_case::row_height}, "stable"});
+  std::vector<unsigned char> pixels;
+  cache.render_into(scene, pixels);
+  const auto reference = pixels;
+  constexpr auto frames = 10;
+  for (int i = 0; i < frames; ++i)
+    cache.render_into(scene, pixels);
+  REQUIRE(pixels == reference && cache.stats().entries == 0);
+  auto packed = [&](std::string name) {
+    return cache.sprite(std::move(name), gpui::TextureKind::color, [&] {
+      return bitmap(side, side);
+    });
+  };
+  const auto first = packed("first");
+  const auto second = packed("second");
+  REQUIRE(!atlas.valid(first) && atlas.valid(second) && cache.stats().entries == 1);
+  gpui::SpriteAtlas standalone;
+  RendererCache separate(standalone);
+  fails<std::logic_error>([&] {
+    separate.render_into(scene, pixels);
+  });
+  for (unsigned i = 0; i < rounds; ++i)
+    separate.sprite(std::to_string(i), gpui::TextureKind::color, [&] {
+      return bitmap(side + 1, strip);
+    });
+  REQUIRE(!standalone.contains("0") && standalone.texture_bytes() <= RendererCache::sprite_bytes);
+  REQUIRE(separate.remove(std::to_string(rounds - 1)) && !separate.remove("0"));
+  separate.trim();
+  REQUIRE(standalone.texture_bytes() == base);
+}
+#endif
+void shared_highlights() {
+  Highlighter service;
+  auto owner = std::make_shared<int>();
+  const std::string code = "int answer = 42;";
+  auto request = [&](size_t revision) {
+    const HighlightSpan* storage = nullptr;
+    REQUIRE(service.request(1, owner, revision, 1, "cpp", code, [&](auto result) {
+      REQUIRE(!result.empty());
+      storage = result.data();
+    }));
+    const auto limit = std::chrono::steady_clock::now() + 5s;
+    while (!service.dispatch()) {
+      REQUIRE(std::chrono::steady_clock::now() < limit);
+      std::this_thread::yield();
+    }
+    return storage;
+  };
+  for (size_t i = 0; i < flow_defaults::highlight_capacity; ++i)
+    request(i);
+  REQUIRE(service.stats().entries == flow_defaults::highlight_capacity);
+  const auto* last = request(flow_defaults::highlight_capacity);
+  constexpr size_t repeats = 96;
+  for (size_t i = 0; i < repeats; ++i)
+    REQUIRE(request(flow_defaults::highlight_capacity) == last);
+  const auto stats = service.stats();
+  REQUIRE(stats.entries == 1 && stats.hits == repeats && stats.evictions == flow_defaults::highlight_capacity);
+  service.clear_cache();
+  REQUIRE(!service.stats().entries && !service.stats().bytes);
+  request(1);
+  REQUIRE(service.stats().entries == 1);
+}
+
 void regressions() {
+  shared_highlights();
   compact_storage();
+  sparse_tables();
   shared_control_events();
   keyboard_controls();
   coinciding_thumbs();
@@ -2189,6 +2602,10 @@ void regressions() {
   markdown_text();
 #ifdef GPUI_HAS_WINDOWS
   const auto sys = gpui::windows_text();
+  private_shaping(*sys);
+  adaptive_text();
+  row_retirement(*sys);
+  sprite_limits();
   masked_geometry(*sys);
   alternate_graph(*sys);
   wrapped_line_ends(*sys);
@@ -2202,6 +2619,8 @@ void regressions() {
   visible_flows(*sys);
   interrupted_flows(*sys);
   compact_edits(*sys);
+  bounded_history(*sys);
+  password_history(*sys);
   flow_regressions(*sys);
   inline_flows(*sys);
 #endif

@@ -113,6 +113,21 @@ struct Pane {
   std::map<Id, Mounted> prepared;
   std::deque<Id> insertion_order;
   std::optional<double> measured_offset;
+  size_t stable_frames = 0;
+  void retire_rows(bool changed) {
+    constexpr size_t idle_frames = 16;
+    if (changed)
+      stable_frames = 0;
+    else if (stable_frames < idle_frames && ++stable_frames == idle_frames) {
+      std::erase_if(insertion_order, [&](Id key) {
+        if (mounted.contains(key))
+          return false;
+        prepared.erase(key);
+        return true;
+      });
+      cache.trim(mounted.size());
+    }
+  }
   float last_width = 0, last_font = 0;
   Mounted prepare(Id key, float width, float font) {
     if (width != last_width || font != last_font) {
@@ -135,7 +150,7 @@ struct Pane {
     insertion_order.push_back(key);
     return prepared.emplace(key, Mounted{{}, doc, layout, presentation}).first->second;
   }
-  LayoutCache cache;
+  kit::TextCache cache;
   std::optional<kit::Endpoint> start, finish;
   bool dragging = false;
   Rect viewport{};
@@ -208,7 +223,7 @@ struct Pane {
   }
 };
 struct Gallery final : View {
-  std::unique_ptr<TextSystem> system = windows_text();
+  std::unique_ptr<TextSystem> system = kit::adaptive_windows_text();
   Pane channel{*system}, thread{*system};
   kit::LayoutTree layout;
   kit::Theme& theme;
@@ -603,6 +618,7 @@ struct Gallery final : View {
                       base + gallery_ui::scrollbar,
                       base + gallery_ui::jump_button},
                      0);
+      p.retire_rows(prefetch);
       if (p.start && p.finish) {
         auto a = *p.start, b = *p.finish;
         if (a.key > b.key || (a.key == b.key && a.byte > b.byte))

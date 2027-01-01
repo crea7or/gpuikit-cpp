@@ -22,6 +22,8 @@ The external sources below are bundled, including PlutoVG 1.3.3 in the LunaSVG r
 | [MD4C](https://github.com/mity/md4c) | `MD4C_ROOT` | `f9e5eb232b95b737373ae706648cb75bd259ed1a` |
 | [LunaSVG](https://github.com/sammycage/lunasvg) with its PlutoVG submodule | `LUNASVG_ROOT` | `e8220ed1ab269860dc20d2de4e95e5560be26c68` |
 
+The bundled MD4C adds the opt-in `MD_FLAG_NO_TABLE_PADDING` in `src/md4c.h` and guards the missing-cell loop in `src/md4c.c`. Preserve these changes when refreshing the dependency. Kit counts missing cells from the table width and applies its padding budget once per row. An unmodified MD4C override produces the same document but still visits every missing cell.
+
 ## Build and install
 
 Compiler warnings fail the build for Kit, the gallery, the examples, the tests and the coverage executable. Dependencies retain their own policies. Linking `gpui_kit::gpui_kit` does not impose this setting on applications.

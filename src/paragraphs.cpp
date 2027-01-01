@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <mutex>
+#include <list>
 #include <ranges>
 
 namespace gpui_kit {
@@ -18,28 +19,77 @@ constexpr auto paragraph_threshold = 4096;
 
 namespace {
 using namespace gpui;
+struct Entry;
+struct RowPool {
+  static constexpr size_t max_rows = 8192, byte_limit = 8 * 1024 * 1024, window = 64;
+  std::list<const Entry*> recent;
+  std::mutex mutex;
+  size_t bytes = 0, tick = 0, distinct = 0;
+  void evict(const Entry& entry);
+};
+// The page owns the text and metrics for every row. Only recent rows need
+// native layouts. Hold a strong reference for the duration of each query.
 struct Entry {
   std::string text;
-  mutable std::unique_ptr<TextLayout> layout;
   Rect box{};
-  // Input borrows its text system for the lifetime of the document. Only
-  // unwrapped, single-font rows may postpone shaping until a geometry query.
-  TextSystem* deferred = nullptr;
-  float width = 0;
-  mutable std::once_flag ready;
-  const TextLayout& shaped() const {
-    if (deferred) {
-      std::call_once(ready, [this] {
-        auto value = deferred->shape(text, width, false);
-        const auto& stops = value->stops();
-        if (stops.empty() || stops.front() != 0 || stops.back() != text.size())
-          throw std::logic_error("invalid paragraph stops");
-        layout = std::move(value);
-      });
+  std::reference_wrapper<RowPool> pool;
+  std::reference_wrapper<TextSystem> native;
+  float width;
+  bool wrap, rtl;
+  float size;
+  bool deferred = false;
+  mutable std::shared_ptr<const TextLayout> layout;
+  mutable std::list<const Entry*>::iterator position;
+  mutable size_t cost = 0, stamp = 0;
+  Entry(RowPool& cache, TextSystem& system, float w, bool soft, float font = uiDefaults::fontSize, bool right = false)
+      : pool(cache), native(system), width(w), wrap(soft), rtl(right), size(font) {}
+  Entry(const Entry&) = delete;
+  Entry& operator=(const Entry&) = delete;
+  Entry(Entry&&) = delete;
+  Entry& operator=(Entry&&) = delete;
+  ~Entry() {
+    if (layout)
+      pool.get().evict(*this);
+  }
+  std::shared_ptr<const TextLayout> shaped() const {
+    auto& cache = pool.get();
+    std::lock_guard lock(cache.mutex);
+    if (layout) {
+      if (stamp / RowPool::window != cache.tick / RowPool::window)
+        ++cache.distinct;
+      cache.recent.splice(cache.recent.begin(), cache.recent, position);
+    } else {
+      std::shared_ptr<const TextLayout> value = native.get().shape(text, width, wrap, size, rtl);
+      const auto& stops = value->stops();
+      if (stops.empty() || stops.front() != 0 || stops.back() != text.size())
+        throw std::logic_error("invalid paragraph stops");
+      cost = sizeof(TextLayout) + text.size() + stops.size() * (sizeof(size_t) + sizeof(uint32_t));
+      if (cost > RowPool::byte_limit)
+        return value;
+      cache.recent.push_front(this);
+      position = cache.recent.begin();
+      layout = std::move(value);
+      cache.bytes += cost;
+      ++cache.distinct;
+      while (cache.recent.size() > RowPool::max_rows || cache.bytes > RowPool::byte_limit)
+        cache.evict(*cache.recent.back());
     }
-    return *layout;
+    stamp = cache.tick++;
+    if (cache.tick % RowPool::window == 0) {
+      constexpr size_t quiet = 8;
+      if (cache.distinct <= quiet)
+        while (cache.recent.size() > RowPool::window)
+          cache.evict(*cache.recent.back());
+      cache.distinct = 0;
+    }
+    return layout;
   }
 };
+void RowPool::evict(const Entry& entry) {
+  bytes -= entry.cost;
+  recent.erase(entry.position);
+  entry.layout.reset();
+}
 struct Block {
   size_t start;
   float top;
@@ -75,19 +125,21 @@ struct ParagraphLayout final : TextLayout {
     if (deferred_width)
       for (const auto& b : blocks)
         if (b.entry->deferred)
-          result.w = std::max(result.w, b.entry->shaped().bounds().w);
+          result.w = std::max(result.w, b.entry->shaped()->bounds().w);
     return result;
   }
   bool deferred_width = false;
-  float baseline() const override { return blocks.front().entry->shaped().baseline(); }
+  float baseline() const override { return blocks.front().entry->shaped()->baseline(); }
   const std::vector<size_t>& stops() const override {
     std::lock_guard lock(flatten);
     if (boundaries.empty()) {
       std::vector<size_t> result;
       result.reserve(length + 1);
-      for (size_t i = 0; i < blocks.size(); ++i)
-        for (auto stop : blocks[i].entry->shaped().stops())
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto local = blocks[i].entry->shaped();
+        for (auto stop : local->stops())
           result.push_back(start(i) + stop);
+      }
       boundaries.swap(result);
     }
     return boundaries;
@@ -97,14 +149,16 @@ struct ParagraphLayout final : TextLayout {
       throw std::logic_error("invalid document length");
     auto i = index(offset);
     auto& b = blocks[i];
-    auto& local = b.entry->shaped().stops();
+    const auto pin = b.entry->shaped();
+    const auto& local = pin->stops();
     auto it = std::lower_bound(local.begin(), local.end(), offset - start(i));
     // A caret between CR and LF moves past the whole line ending.
     return it == local.end() ? start(i + 1) : start(i) + *it;
   }
   size_t adjacent_stop(size_t offset, bool forward) const override {
     const auto i = index(offset);
-    const auto& local = blocks[i].entry->shaped().stops();
+    const auto pin = blocks[i].entry->shaped();
+    const auto& local = pin->stops();
     const auto within = offset - start(i);
     if (forward) {
       auto it = std::ranges::upper_bound(local, within);
@@ -138,14 +192,14 @@ struct ParagraphLayout final : TextLayout {
   Rect caret(size_t offset) const override {
     const auto i = index(offset);
     auto& b = blocks[i];
-    auto r = b.entry->shaped().caret(offset - start(i));
+    auto r = b.entry->shaped()->caret(offset - start(i));
     r.y += b.top;
     return r;
   }
   size_t hit(float x, float y) const override {
     const auto i = row(y);
     auto& b = blocks[i];
-    return start(i) + b.entry->shaped().hit(x, y - b.top);
+    return start(i) + b.entry->shaped()->hit(x, y - b.top);
   }
   std::vector<Rect> selection(size_t first, size_t last) const override {
     if (last < first || last > length)
@@ -154,10 +208,11 @@ struct ParagraphLayout final : TextLayout {
     for (size_t i = index(first); i < blocks.size() && start(i) < last; ++i) {
       auto& b = blocks[i];
       auto begin = std::max(first, start(i)) - start(i);
-      auto end = std::min(last - start(i), b.entry->shaped().stops().back());
+      const auto local = b.entry->shaped();
+      auto end = std::min(last - start(i), local->stops().back());
       if (begin >= end)
         continue;
-      for (auto r : b.entry->shaped().selection(begin, end)) {
+      for (auto r : local->selection(begin, end)) {
         r.y += b.top;
         out.push_back(r);
       }
@@ -171,7 +226,7 @@ struct ParagraphLayout final : TextLayout {
       b.start = start(i);
       if (!out.empty())
         out.back().next = b.start;
-      for (auto r : b.entry->shaped().lines()) {
+      for (auto r : b.entry->shaped()->lines()) {
         r.top += b.top;
         r.first += b.start;
         r.last += b.start;
@@ -184,7 +239,7 @@ struct ParagraphLayout final : TextLayout {
   std::vector<ShapedRun> runs() const override {
     std::vector<ShapedRun> out;
     for (size_t i = 0; i < blocks.size(); ++i)
-      for (auto& run : blocks[i].entry->shaped().runs()) {
+      for (auto& run : blocks[i].entry->shaped()->runs()) {
         for (auto& glyph : run.glyphs) {
           glyph.cluster += start(i);
           glyph.y += blocks[i].top;
@@ -280,6 +335,7 @@ class ParagraphSystem final : public TextSystem {
   std::reference_wrapper<TextSystem> native;
   bool wrap, masked;
   float width = 0;
+  RowPool pool;
   std::shared_ptr<const Rows> previous;
 
  public:
@@ -292,18 +348,15 @@ class ParagraphSystem final : public TextSystem {
       return {};
     const auto index = doc->index(offset);
     auto& block = doc->blocks[index];
-    auto entry = std::make_shared<Entry>();
+    auto entry = std::make_shared<Entry>(pool, native.get(), width, wrap);
     const auto begin = doc->start(index);
     const auto within = offset - begin;
     const auto& old = block.entry->text;
     entry->text.reserve(old.size() + value.size());
     entry->text.append(old, 0, within).append(value).append(old, within);
-    entry->layout = native.get().shape(entry->text, width, wrap);
-    const auto& stops = entry->layout->stops();
-    if (stops.empty() || stops.front() != 0 || stops.back() != entry->text.size())
-      throw std::logic_error("invalid paragraph stops");
-    entry->box = entry->layout->bounds();
-    const auto caret = begin + entry->layout->ceiling_stop(within + value.size(), entry->text.size());
+    const auto shaped = entry->shaped();
+    entry->box = shaped->bounds();
+    const auto caret = begin + shaped->ceiling_stop(within + value.size(), entry->text.size());
     const auto dy = entry->box.h - block.entry->box.h;
     auto& pages = doc->storage->pages;
     const auto page_index = index / page_size;
@@ -351,7 +404,17 @@ class ParagraphSystem final : public TextSystem {
   }
   std::unique_ptr<TextLayout> shape(const std::string& text, float w, bool, float size, bool rtl) override {
     if (masked) {
-      auto stops = native.get().shape(text, w, wrap, size, rtl)->stops();
+      // Only the mask reaches the shared text system. Use a transient system
+      // and an explicit run so DirectWrite computes uncached cluster stops.
+      std::vector<size_t> stops{0};
+      if (!text.empty()) {
+#ifdef GPUI_HAS_WINDOWS
+        const TextRun plain{0, text.size(), size};
+        stops = windows_text()->shape_styled({text, w, wrap, size, rtl, std::span(&plain, 1)})->stops();
+#else
+        stops = native.get().shape(text, w, wrap, size, rtl)->stops();
+#endif
+      }
       if (stops.empty())
         throw std::logic_error("invalid masked text stops");
       auto mask = native.get().shape(std::string(stops.size() - 1, '*'), w, wrap, size, rtl);
@@ -436,21 +499,16 @@ class ParagraphSystem final : public TextSystem {
         }
       if (!entry) {
         ++misses;
-        auto fresh = std::make_shared<Entry>();
+        auto fresh = std::make_shared<Entry>(pool, native.get(), w, wrap, size, rtl);
         fresh->text = part;
         const bool simple = result->deferred_width && !part.empty() && std::ranges::all_of(part, [](unsigned char c) {
                               return c >= ascii_space && c <= ascii_tilde;
                             });
         if (simple && row_height) {
-          fresh->deferred = &native.get();
-          fresh->width = w;
+          fresh->deferred = true;
           fresh->box.h = *row_height;
         } else {
-          fresh->layout = native.get().shape(fresh->text, w, wrap, size, rtl);
-          auto& stops = fresh->layout->stops();
-          if (stops.empty() || stops.front() != 0 || stops.back() != part.size())
-            throw std::logic_error("invalid paragraph stops");
-          fresh->box = fresh->layout->bounds();
+          fresh->box = fresh->shaped()->bounds();
           if (simple)
             row_height = fresh->box.h;
         }
@@ -488,7 +546,7 @@ class ParagraphSystem final : public TextSystem {
 }  // namespace
 Input::Input(gpui::TextSystem& system, float width, bool multi, bool mask, bool soft)
     : paragraphs(std::make_unique<ParagraphSystem>(system, multi && soft, mask)),
-      client(*paragraphs, width),
+      client(*paragraphs, width, !mask),
       multiline(multi),
       masked(mask),
       wrap(multi && soft),
@@ -510,19 +568,20 @@ size_t Input::visual_step(size_t byte, bool right, std::optional<size_t> collaps
     *collapse -= first;
   }
   const auto within = byte - first;
-  const auto& local = document->blocks[i].entry->shaped();
-  const auto next = visual.step(local, within, right, collapse);
+  visual_pin = document->blocks[i].entry->shaped();
+  const auto next = visual.step(*visual_pin, within, right, collapse);
   if (collapse || next != within)
     return first + next;
   if (right ? i + 1 == document->blocks.size() : i == 0)
     return byte;
   const auto neighbor = right ? i + 1 : i - 1;
-  return document->start(neighbor) + visual.edge(document->blocks[neighbor].entry->shaped(), !right);
+  visual_pin = document->blocks[neighbor].entry->shaped();
+  return document->start(neighbor) + visual.edge(*visual_pin, !right);
 }
 float Input::row_width(size_t byte) const {
   const auto& shape = client.shaped();
   if (const auto* document = dynamic_cast<const ParagraphLayout*>(&shape))
-    return document->blocks[document->index(byte)].entry->shaped().bounds().w;
+    return document->blocks[document->index(byte)].entry->shaped()->bounds().w;
   return shape.bounds().w;
 }
 gpui::TextRange Input::visible_bytes(float height) const {

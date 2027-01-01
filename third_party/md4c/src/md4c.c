@@ -5319,8 +5319,10 @@ md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
         MD_CHECK(md_process_table_cell(ctx, cell_type, align[i], cell_begs[i], cell_begs[i+1]-1));
     /* Make sure we report enough table cells even if the current table contains
      * too few of them. */
-    while(i < col_count)
-        MD_CHECK(md_process_table_cell(ctx, cell_type, align[i++], 0, 0));
+    if(!(ctx->parser.flags & MD_FLAG_NO_TABLE_PADDING)) {
+        while(i < col_count)
+            MD_CHECK(md_process_table_cell(ctx, cell_type, align[i++], 0, 0));
+    }
     MD_LEAVE_BLOCK(MD_BLOCK_TR, NULL);
 
 abort:

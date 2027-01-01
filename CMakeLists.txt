@@ -105,7 +105,7 @@ endif()
 # Initialize only Kit targets. Dependencies above retain their own warning
 # policies, and this directory setting does not propagate to parent projects.
 set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
-set(sources src/backend.cpp src/controls.cpp src/text.cpp src/scroll.cpp src/editor.cpp src/paragraphs.cpp src/flow.cpp src/services.cpp src/widgets.cpp
+set(sources src/backend.cpp src/cache.cpp src/controls.cpp src/text.cpp src/scroll.cpp src/editor.cpp src/paragraphs.cpp src/flow.cpp src/services.cpp src/widgets.cpp
   # The HTML5 entity table is not part of the md4c library target.
   "${MD4C_ROOT}/src/entity.c")
 if(GPUI_WINDOWS)

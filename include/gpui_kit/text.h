@@ -12,8 +12,14 @@ class VisualCarets {
   void clear() {
     order.clear();
     rank.clear();
+    constexpr size_t idle_limit = 4096;
+    if (order.capacity() > idle_limit)
+      std::vector<size_t>().swap(order);
+    if (rank.capacity() > idle_limit)
+      std::vector<size_t>().swap(rank);
     source = nullptr;
   }
+  size_t storage_bytes() const { return sizeof(size_t) * (order.capacity() + rank.capacity()); }
   // Return the leftmost or rightmost stop in visual order.
   size_t edge(const gpui::TextLayout&, bool last);
   size_t step(const gpui::TextLayout&, size_t, bool right, std::optional<size_t> collapse = {});
@@ -23,7 +29,7 @@ class Input {
   // GPUI batches edits for incremental shaping. Kit owns the undo boundaries.
   class Model final : public gpui::TextClient {
     friend class Input;
-    Model(gpui::TextSystem& engine, float w) : TextClient(engine, w) {}
+    Model(gpui::TextSystem& engine, float w, bool keeps_history) : TextClient(engine, w), remembers(keeps_history) {}
     struct Change {
       size_t at, count;
       std::string restore;
@@ -31,9 +37,15 @@ class Input {
     struct Step {
       gpui::TextRange selected;
       std::vector<Change> changes;
+      size_t restored = 0;
+      void append(Change change);
+      size_t bytes() const noexcept { return sizeof(Step) + changes.size() * sizeof(Change) + restored; }
     };
     static constexpr size_t history_limit = 100;
+    // False for passwords, whose earlier values must not be recoverable.
+    bool remembers;
     std::vector<Step> history;
+    size_t retained = 0;
     size_t cursor = 0;
     std::optional<Step> pending;
     bool batching = false;
@@ -41,8 +53,11 @@ class Input {
       select(range);
       batching = false;
     }
-    Step capture(gpui::TextRange range, size_t length, bool join);
-    void record(Step step, bool join);
+    Change capture(gpui::TextRange range, size_t length) const;
+    Step prepare(Change change);
+    void record(Step step);
+    void trim() noexcept;
+    void forget();
     void change(std::string value, bool join = false, gpui::Kind kind = gpui::Kind::input);
     void compose(std::optional<gpui::TextRange>, std::string, gpui::TextRange);
     void finish();
@@ -53,12 +68,16 @@ class Input {
     bool replay(bool forward);
 
    public:
+    // Bytes of replaced text kept for undo and redo. The nearest step in each
+    // direction is kept even when it is larger.
+    static constexpr size_t history_bytes = size_t{16} << 20;
     bool can_undo() const noexcept { return pending || cursor != 0; }
     bool can_redo() const noexcept { return !pending && cursor < history.size(); }
   };
 
  private:
   VisualCarets visual;
+  std::shared_ptr<const gpui::TextLayout> visual_pin;
   std::unique_ptr<gpui::TextSystem> paragraphs;
   Model client;
   std::optional<gpui::Id> painted_id;
@@ -79,6 +98,7 @@ class Input {
   std::chrono::steady_clock::time_point last{};
   void interrupt() {
     visual.clear();
+    visual_pin.reset();
     group.reset();
     anchor.reset();
     desired.reset();
@@ -150,6 +170,11 @@ class Input {
       spelling.clear();
     reveal();
     return ok;
+  }
+  // Release all undo and redo steps. The text and an active composition remain.
+  void clear_history() {
+    group.reset();
+    client.forget();
   }
   void focus(bool);
   bool blink(std::chrono::milliseconds);

@@ -762,7 +762,8 @@ void flow() {
 }
 #endif
 }  // namespace
-void extended(std::string_view name) {
+bool extended(std::string_view name) {
+  bool ran = false;
   if (name.empty() || name == "transcript") {
     MessageScroller batch;
     std::vector<Row> rows;
@@ -791,6 +792,7 @@ void extended(std::string_view name) {
     if (name.empty() || name == group) {
       std::cout << group << std::endl;
       fn();
+      ran = true;
     }
   };
   run("layout", layout);
@@ -803,4 +805,5 @@ void extended(std::string_view name) {
   run("flow", flow);
   run("editing", editing);
 #endif
+  return ran;
 }

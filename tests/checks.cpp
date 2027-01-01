@@ -414,27 +414,39 @@ void host() {
 #endif
 }
 }  // namespace
-void extended(std::string_view);
+bool extended(std::string_view);
 void branches();
 namespace cases {
 void regressions();
 }
 int main(int argc, char** argv) try {
   const std::span arguments(argv, static_cast<size_t>(argc));
-  if (argc == 1 || std::string_view(arguments[1]) == "branches")
+  if (argc > 2 || (argc == 2 && std::string_view(arguments[1]).empty()))
+    throw std::invalid_argument("expected one test group or no arguments");
+  const auto requested = argc == 1 ? std::string_view{} : std::string_view(arguments[1]);
+  bool ran = false;
+  if (requested.empty() || requested == "branches") {
     branches();
-  if (argc == 1 || std::string_view(arguments[1]) == "regressions")
+    ran = true;
+  }
+  if (requested.empty() || requested == "regressions") {
     cases::regressions();
-  extended(argc == 1 ? std::string_view{} : std::string_view(arguments[1]));
+    ran = true;
+  }
+  if (extended(requested))
+    ran = true;
   for (auto [name, fn] : {std::pair<const char*, void (*)()>{"rust", rust},
                           {"scroll", scroll},
                           {"controls", controls},
                           {"rich", rich},
                           {"host", host}})
-    if (argc == 1 || std::string_view(arguments[1]) == name) {
+    if (requested.empty() || requested == name) {
       std::cout << name << std::endl;
       fn();
+      ran = true;
     }
+  if (!ran)
+    throw std::invalid_argument("unknown test group: " + std::string(requested));
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';

@@ -396,7 +396,7 @@ size_t MessageScroller::measure(uint64_t rev,
   if (revision != rev) {
     revision = rev;
     scan = 0;
-    measured.clear();
+    decltype(measured){}.swap(measured);
     ++epoch;
   }
   if (!budget || !fn)

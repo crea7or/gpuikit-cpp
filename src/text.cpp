@@ -2,7 +2,7 @@
 #include "key_codes.h"
 #include <gpui_kit/events.h>
 #include <gpui_kit/text.h>
-#include <md4c.h>
+#include "markdown_flags.h"
 
 #include <array>
 #include <cctype>
@@ -159,6 +159,7 @@ void Input::viewport_size(float w, float h) {
     return;
   if (w != shaped_width) {
     visual.clear();
+    visual_pin.reset();
     client.resize(w);
     shaped_width = w;
   }
@@ -293,8 +294,15 @@ std::string ordinal(const List& list, size_t depth) {
     label.insert(label.begin(), static_cast<char>((depth == 1 ? 'A' : 'a') + (n - 1) % alphabet_size));
   return label + ". ";
 }
+// Only materialize a bounded number of trailing blanks across all tables.
+constexpr size_t filled_cells = 1024;
+constexpr size_t source_bytes_per_filled_cell = 8;
 struct Parser {
   Document doc;
+  // Blank cells wait until the row shows whether they separate any content.
+  size_t blank_cells = 0, spare_cells = filled_cells;
+  size_t columns = 0, remaining = 0;
+  bool cell_waiting = false, row_has_cells = false;
   std::vector<List> lists;
   std::exception_ptr error;
   std::vector<std::optional<size_t>> stack;
@@ -392,6 +400,35 @@ struct Parser {
       doc.nodes[*index].display.last = doc.display.size();
     stack.pop_back();
   }
+  void finish_cell() {
+    finish();
+    add("\t", cursor);
+    row_has_cells = true;
+  }
+  void add_blank_cells(size_t count) {
+    for (; count; --count) {
+      begin(NodeKind::cell);
+      finish_cell();
+    }
+  }
+  // Called before the content of a cell.
+  void open_cell() {
+    if (!std::exchange(cell_waiting, false))
+      return;
+    add_blank_cells(std::exchange(blank_cells, 0));
+    begin(NodeKind::cell);
+  }
+  void finish_row() {
+    const auto count = std::min(std::exchange(blank_cells, 0) + remaining, spare_cells);
+    spare_cells -= count;
+    add_blank_cells(count);
+    // Remove the separator after the last cell of this row.
+    if (std::exchange(row_has_cells, false)) {
+      doc.display.pop_back();
+      doc.source_bytes.pop_back();
+      doc.source_ends.pop_back();
+    }
+  }
   static int block(MD_BLOCKTYPE type, void* detail, void* data) {
     return guard(data, [&](Parser& p) {
       using enum NodeKind;
@@ -442,11 +479,17 @@ struct Parser {
           p.begin(code, attribute(static_cast<MD_BLOCK_CODE_DETAIL*>(detail)->lang));
           break;
         case MD_BLOCK_TABLE:
+          p.columns = static_cast<MD_BLOCK_TABLE_DETAIL*>(detail)->col_count;
           p.begin(table);
+          break;
+        case MD_BLOCK_TR:
+          p.remaining = p.columns;
+          p.begin({});
           break;
         case MD_BLOCK_TH:
         case MD_BLOCK_TD:
-          p.begin(cell);
+          --p.remaining;
+          p.cell_waiting = true;
           break;
         default:
           p.begin({});
@@ -456,25 +499,27 @@ struct Parser {
   }
   static int leave_block(MD_BLOCKTYPE type, void*, void* data) {
     return guard(data, [&](Parser& p) {
-      if (type == MD_BLOCK_TR && p.doc.display.ends_with('\t')) {
-        p.doc.display.pop_back();
-        p.doc.source_bytes.pop_back();
-        p.doc.source_ends.pop_back();
+      if (type == MD_BLOCK_TD || type == MD_BLOCK_TH) {
+        if (std::exchange(p.cell_waiting, false))
+          ++p.blank_cells;
+        else
+          p.finish_cell();
+        return;
       }
+      if (type == MD_BLOCK_TR)
+        p.finish_row();
       if (type == MD_BLOCK_CODE)
         p.in_code = false;
       p.finish();
       if (type == MD_BLOCK_UL || type == MD_BLOCK_OL)
         p.lists.pop_back();
-      if (type == MD_BLOCK_TD || type == MD_BLOCK_TH)
-        p.add("\t", p.cursor);
-      else
-        p.break_line = true;
+      p.break_line = true;
     });
   }
   static int span(MD_SPANTYPE type, void* detail, void* data) {
     return guard(data, [&](Parser& p) {
       using enum NodeKind;
+      p.open_cell();
       switch (type) {
         case MD_SPAN_A:
           p.begin(link, attribute(static_cast<MD_SPAN_A_DETAIL*>(detail)->href));
@@ -502,6 +547,7 @@ struct Parser {
   }
   static int text(MD_TEXTTYPE type, const char* s, MD_SIZE n, void* data) {
     return guard(data, [&](Parser& p) {
+      p.open_cell();
       p.flush();
       if (type == MD_TEXT_BR || type == MD_TEXT_SOFTBR) {
         p.add(type == MD_TEXT_BR ? "\n" : " ", p.cursor);
@@ -537,10 +583,10 @@ Document markdown(std::string source, const MarkdownExtensions& ext) {
     throw std::length_error("markdown");
   Parser p;
   p.doc.source = std::move(source);
+  p.spare_cells += p.doc.source.size() / source_bytes_per_filled_cell;
   p.doc.revision = ext.context.revision;
   MD_PARSER parser{};
-  parser.flags =
-      MD_FLAG_NOHTML | MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS;
+  parser.flags = detail::markdown_flags;
   parser.enter_block = Parser::block;
   parser.leave_block = Parser::leave_block;
   parser.enter_span = Parser::span;
