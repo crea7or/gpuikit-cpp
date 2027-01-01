@@ -53,6 +53,12 @@ inline constexpr auto list_width = 100;
 inline constexpr auto width = 300;
 inline constexpr auto paragraph_count = 400;
 inline constexpr auto option_key = 13;
+inline constexpr auto large_row = 500;
+inline constexpr auto rounding = 1e-9;
+inline constexpr auto end_key = 35;
+inline constexpr auto home_key = 36;
+inline constexpr auto up_key = 38;
+inline constexpr auto down_key = 40;
 inline constexpr auto space_key = 32;
 inline constexpr auto half = 50;
 inline constexpr auto near_half = 51;
@@ -153,7 +159,11 @@ void random_splices() {
         const auto same = std::ranges::find(shown, anchor.row.key, [](const auto& v) {
           return v.row.key;
         });
-        if (same != shown.end())
+        // A row that shrank out of view keeps its lower edge instead.
+        if (same != shown.end() && -anchor.top > same->row.height)
+          REQUIRE(std::abs(same->top + same->row.height - std::min(same->row.height, anchor.top + anchor.row.height)) <
+                  regression_case::rounding);
+        else if (same != shown.end())
           REQUIRE(same->top == anchor.top);
       }
       if (!model.empty()) {
@@ -280,6 +290,24 @@ void large_select() {
   Event click{Kind::up};
   click.code = regression_case::penultimate;
   REQUIRE(select.handle(click) && select.value() == 1999);
+  REQUIRE(select.open());
+  scene.nodes.clear();
+  select.paint(scene, regression_case::select_id, box, view, *Theme{}.snapshot());
+  std::ranges::reverse(items);
+  select.reset(items);
+  std::ranges::reverse(items);
+  scene.nodes.clear();
+  select.paint(scene, regression_case::select_id, box, view, *Theme{}.snapshot());
+  REQUIRE(scene.nodes.front().activeDescendant == regression_case::penultimate);
+  REQUIRE(std::ranges::find(scene.nodes, regression_case::penultimate, &gpui::Element::id) != scene.nodes.end());
+  constexpr Id wide_id = 0x100000001ULL;
+  Select wide;
+  wide.reset({{1, "low"}, {wide_id, "high"}});
+  REQUIRE(wide.open());
+  click.code = static_cast<unsigned>(wide_id);
+  REQUIRE(!wide.handle(click) && !wide.value() && wide.expanded());
+  REQUIRE(wide.handle(click, wide_id) && wide.value() == wide_id);
+  REQUIRE(wide.open() && wide.handle({Kind::activate}, 1) && wide.value() == 1);
   // Choices presents an arbitrary window of its options.
   Choices choices(ChoiceMode::radio);
   choices.reset(items);
@@ -320,6 +348,67 @@ void press(gpui::TestWindow& window, unsigned code, bool held = false) {
   }
   e.kind = Kind::key_up;
   window.dispatch_event(e);
+}
+void shared_control_events() {
+  using namespace regression_case;
+  const std::vector<Option> items{{1, "first"}, {2, "second"}};
+  Select select;
+  select.reset(items);
+  REQUIRE(select.open());
+  Choices choices(ChoiceMode::toggle_group);
+  choices.reset(items);
+  SliderState slider{Slider(0, percent), half, {}};
+  MessageScroller list;
+  list.resize(row_height);
+  REQUIRE(list.append(numbered(3)));
+  list.seek(0);
+  Button button{1, "Action"};
+  Switch toggle;
+  Checkbox check;
+  WindowRoot root;
+  auto owner = std::make_shared<int>();
+  auto alert = root.open({{dialog_id, Layer::alert, {1, 2}}, owner});
+  int completions = 0;
+  const auto accept = [&] {
+    ++completions;
+    return true;
+  };
+  auto held = key(option_key);
+  held.repeat = true;
+  REQUIRE(root.route(held, 1, nullptr, accept) && !completions);
+  for (auto kind : {Kind::activate, Kind::up}) {
+    Event repeated{kind};
+    repeated.code = 1;
+    repeated.repeat = true;
+    button.handle({Kind::down});
+    REQUIRE(!button.handle(repeated) && !check.handle(repeated) && !toggle.handle(repeated));
+    REQUIRE(!choices.handle(repeated, 1) && !select.handle(repeated) && !select.handle(repeated, 1));
+    REQUIRE(!list.handle(repeated, renderers.jump_id, renderers) && !list.following_tail());
+    REQUIRE(!root.route(repeated, 1) && alert.active());
+  }
+  REQUIRE(!button.pressed && select.expanded() && !select.value());
+  Event release{Kind::activate};
+  release.click = gpui::KeyboardClick{gpui::KeyboardButton::enter, box};
+  REQUIRE(button.handle(release) && toggle.handle(release) && check.handle(release) && choices.handle(release, 1));
+  REQUIRE(toggle.value.state == check.state && check.state == Check::on && choices.selected(1));
+  REQUIRE(!select.handle(release, 1) && select.expanded());
+  REQUIRE(!root.route(release, 1) && alert.active());
+  REQUIRE(list.handle(release, renderers.jump_id, renderers) && list.following_tail());
+  for (bool altgr : {true, false}) {
+    auto stroke = key(down_key, altgr);
+    stroke.alt = altgr;
+    if (!altgr)
+      stroke.preference = gpui::InputPreference::characters;
+    REQUIRE(!select.handle(stroke) && !choices.handle(stroke, 1) && !slider.handle(stroke, box));
+    stroke.code = option_key;
+    REQUIRE(!root.route(stroke, 1, nullptr, accept) && !completions && alert.active());
+  }
+  auto step = key(down_key);
+  step.repeat = true;
+  REQUIRE(choices.handle(step, 1) && choices.cursor() == 2);
+  REQUIRE(slider.handle(step, box) && slider.first == half - slider.mapping.accessible_range(half).step);
+  REQUIRE(select.handle(step) && select.handle(key(option_key)) && select.value() == 2);
+  REQUIRE(root.route(key(option_key), 1, nullptr, accept) && completions == 1 && alert.active());
 }
 void keyboard_controls() {
   // A key press arrives as a key event and as an activation on release. Both
@@ -456,9 +545,38 @@ void separators() {
   });
   REQUIRE(!popup.menu.invoke(0) && !popup.menu.invoke(3) && !*owner);
   REQUIRE(popup.menu.invoke(4) && *owner == 1);
+  NativeMenuPopup inactive;
+  inactive.menu.add({0, "No ID"}, owner, [&] {
+    ++*owner;
+  });
+  inactive.menu.add({1, "No callback"}, owner, std::function<void()>{});
+  inactive.menu.add(gpui::MenuItem::submenu("Group", {{2, "No action"}}), owner, std::function<void(unsigned)>{});
+  const auto drawn = inactive.fallback(box, regression_case::row_height, *Theme{}.snapshot());
+  for (const auto& node : drawn.nodes)
+    REQUIRE(!node.hitTest && !node.tabStop);
+  for (auto id : {0u, 1u, 2u})
+    REQUIRE(!inactive.menu.invoke(id));
+  REQUIRE(*owner == 1);
 }
 void resting_thumb() {
   using namespace regression_case;
+  {
+    MessageScroller list;
+    REQUIRE(list.append(numbered(row_height)));
+    gpui::Scene scene;
+    const Rect bounds{0, 0, list_width, list_height};
+    list.present(scene, bounds, renderers);
+    const auto thumb = std::ranges::find(scene.nodes, renderers.thumb_id, &gpui::Element::id);
+    REQUIRE(thumb != scene.nodes.end());
+    const auto y = thumb->bounds.y + thumb->bounds.h / 2;
+    REQUIRE(list.handle({Kind::down, thumb_x, y}, renderers.thumb_id, renderers));
+    REQUIRE(list.append(std::array{Row{large_row, row_height}}));
+    gpui::Scene next;
+    list.present(next, bounds, renderers);
+    for (const auto kind : {Kind::move, Kind::up})
+      REQUIRE(list.handle({kind, thumb_x, y}, renderers.thumb_id, renderers) && list.following_tail());
+    REQUIRE(list.offset() == list.limit() && !list.unread());
+  }
   // Clicking the thumb at the end used to scroll up by a rounding error.
   std::mt19937 random(seed);
   size_t clicked = 0;
@@ -487,6 +605,250 @@ void resting_thumb() {
     REQUIRE(send(Kind::up, y) && list.following_tail());
   }
   REQUIRE(clicked > scroller_count / 2);
+}
+void short_conversation() {
+  using namespace regression_case;
+  // Scrolling up in a list that fits used to stop it from following new rows.
+  MessageScroller list;
+  list.resize(list_height);
+  REQUIRE(list.append(numbered(2)));
+  REQUIRE(list.wheel(-row_height) == -row_height && list.following_tail());
+  std::vector<Row> more;
+  for (Id id = 3; id <= key_count; ++id)
+    more.push_back({id, row_height});
+  REQUIRE(list.append(more) && list.offset() == list.limit() && !list.unread());
+  REQUIRE(list.wheel(-row_height) == 0 && !list.following_tail());
+}
+void shrinking_row() {
+  using namespace regression_case;
+  auto top = [](const MessageScroller& list, Id id) {
+    for (const auto& row : list.visible(overscroll))
+      if (row.row.key == id)
+        return row.top;
+    throw std::runtime_error("missing row");
+  };
+  const std::array small{Row{2, row_height}};
+  for (const bool replace : {false, true}) {
+    MessageScroller list;
+    list.resize(list_height);
+    REQUIRE(list.append(numbered(key_count)));
+    const std::array large{Row{2, large_row}};
+    auto change = [&](std::span<const Row> rows) {
+      return replace ? list.splice(1, 1, rows) : list.remeasure(list.generation(), rows);
+    };
+    REQUIRE(change(large));
+    // Only the last part of the large row is in view.
+    list.seek(row_height + large_row - row_height);
+    REQUIRE(top(list, 3) == row_height && change(small));
+    REQUIRE(top(list, 3) == row_height && top(list, 2) == 0);
+    // A row that still reaches the view keeps its top in place.
+    REQUIRE(change(large));
+    list.seek(row_height + 4);
+    REQUIRE(change(small) && top(list, 2) == -4);
+    const std::array twice{Row{2, 2 * row_height}};
+    REQUIRE(change(twice));
+    list.seek(2 * row_height);
+    REQUIRE(top(list, 3) == row_height && change(small));
+    REQUIRE(top(list, 3) == row_height && top(list, 2) == 0);
+  }
+}
+void theme_modes() {
+  Theme theme;
+  auto tokens = *theme.snapshot();
+  tokens.reduced_motion = true;
+  tokens.font_size = regression_case::large_size;
+  tokens.radius = tokens.spacing = tokens.shadow = 3;
+  tokens.border = tokens.disabled = 1;
+  theme.set(tokens);
+  for (const auto mode : {ThemeMode::dark, ThemeMode::light}) {
+    theme.set(mode);
+    const auto now = theme.snapshot(), plain = Theme(mode).snapshot();
+    REQUIRE(now->reduced_motion && now->font_size == regression_case::large_size);
+    REQUIRE(now->radius == 3 && now->spacing == 3 && now->shadow == 3);
+    REQUIRE(now->background == plain->background && now->foreground == plain->foreground);
+    REQUIRE(now->border == plain->border && now->disabled == plain->disabled);
+  }
+}
+void returning_tail() {
+  using namespace regression_case;
+  // The list used to stay detached when its end came into view by itself.
+  enum class Change { taller_view, shorter_row, removed_rows };
+  for (const auto change : {Change::taller_view, Change::shorter_row, Change::removed_rows}) {
+    MessageScroller list;
+    list.resize(list_height);
+    REQUIRE(list.append(numbered(key_count)));
+    list.wheel(-row_height);
+    REQUIRE(list.append(std::array{Row{large_row, row_height}}));
+    REQUIRE(!list.following_tail() && list.unread() == 1);
+    if (change == Change::taller_view) {
+      list.resize(list_height + row_height);
+      REQUIRE(!list.following_tail() && list.unread() == 1);
+      list.resize(list_height + 2 * row_height);
+    } else if (change == Change::shorter_row) {
+      REQUIRE(list.append(std::array{Row{large_row + 1, 1}}));
+      const std::array rows{Row{large_row, 1}, Row{key_count, 1}, Row{key_count - 1, 1}};
+      REQUIRE(list.remeasure(list.generation(), rows));
+    } else {
+      REQUIRE(list.splice(key_count - 1, 2, {}));
+    }
+    REQUIRE(list.following_tail() && !list.unread() && list.offset() == list.limit());
+    REQUIRE(list.append(std::array{Row{large_row + 2, row_height}}) && list.offset() == list.limit());
+  }
+  // A jump keeps its target, even when that is at the end.
+  MessageScroller list;
+  list.resize(list_height);
+  REQUIRE(list.append(numbered(key_count)) && list.jump(key_count));
+  REQUIRE(!list.following_tail() && list.offset() == list.limit());
+  const auto place = list.offset();
+  REQUIRE(list.append(std::array{Row{large_row, row_height}}) && list.offset() == place + row_height);
+  REQUIRE(list.append(std::array{Row{large_row + 1, list_height}}) && !list.following_tail());
+}
+void code_nul() {
+  const std::string nul(1, '\0'), shown = "\xef\xbf\xbd";
+  for (const auto& [before, after] : {std::pair("`", "`"), std::pair("```\n", "\n```"), std::pair("    ", "\n")}) {
+    const auto doc = markdown(before + ("a" + nul + nul + "b" + nul) + after);
+    REQUIRE(doc.display.starts_with("a" + shown + shown + "b" + shown));
+    REQUIRE(doc.display.find(shown, 2 + 3 * shown.size()) == doc.display.npos);
+    REQUIRE(doc.display.find('\0') == doc.display.npos);
+    // A Markdown copy keeps the source text.
+    REQUIRE(doc.copy({0, 1 + shown.size()}, true) == "a" + nul);
+    REQUIRE(doc.copy({1 + shown.size(), 2 + 2 * shown.size()}, true) == nul + "b");
+  }
+}
+void mirrored_slider() {
+  using namespace regression_case;
+  constexpr double minimum = 1e-200, maximum = 1e200;
+  const Slider extreme(minimum, maximum, 0, true);
+  REQUIRE(extreme.fraction(minimum) == 0 && extreme.fraction(maximum) == 1);
+  REQUIRE(extreme.value(0) == minimum && extreme.value(1) == maximum);
+  constexpr auto middle = .5;
+  REQUIRE(std::abs(extreme.value(middle) - 1) < rounding);
+  REQUIRE(std::abs(extreme.fraction(1) - middle) < rounding);
+  const Slider narrow(maximum, std::nextafter(maximum, 2 * maximum), 0, true);
+  REQUIRE(narrow.fraction(maximum) == 0 && std::isfinite(narrow.value(middle)));
+  // A right-to-left slider was painted from left to right.
+  constexpr Rect box{list_width, 0, list_width, row_height};
+  const auto theme = *Theme{}.snapshot();
+  for (const bool rtl : {false, true})
+    for (const bool range : {false, true}) {
+      SliderState slider{Slider(0, 1), 0, range ? std::optional{1.} : std::nullopt, {}};
+      const auto at = box.x + box.w / 4;
+      REQUIRE(slider.handle({Kind::down, at, 1}, box, rtl));
+      gpui::Scene scene;
+      slider.paint(scene, 1, box, theme, "Volume", rtl);
+      const auto center = [&](size_t i) {
+        return scene.nodes.at(i).bounds.x + scene.nodes.at(i).bounds.w / 2;
+      };
+      const auto fill = scene.nodes.at(1).bounds;
+      const size_t pressed = range && rtl ? 3 : 2;
+      REQUIRE(std::abs(center(pressed) - at) < 1);
+      if (range)
+        REQUIRE(std::abs(center(5 - pressed) - box.right()) < 1);
+      // The fill touches the start of the track, or joins the two thumbs.
+      REQUIRE(std::abs(fill.x - (range || rtl ? at : box.x)) < 1);
+      REQUIRE(std::abs(fill.right() - (range || rtl ? box.right() : at)) < 1);
+    }
+}
+void code_focus() {
+  using namespace regression_case;
+  OtpInput mixed(4);
+  mixed.set("\uff11\uff12");
+  REQUIRE(mixed.edit("3") == OtpInput::Event::change);
+  REQUIRE(mixed.edit("\uff14") == OtpInput::Event::complete && mixed.value() == "\uff11\uff1234");
+  mixed.set("\u00e9");
+  REQUIRE(mixed.edit("12") == OtpInput::Event::change);
+  REQUIRE(mixed.edit("3") == OtpInput::Event::complete);
+  // A full code used to lose its focus border. So did multibyte characters.
+  const auto theme = *Theme{}.snapshot();
+  for (const auto& [text, current] : {std::pair<std::string, size_t>{"", 0}, {"12", 2}, {"1234", 3}, {"\u00e9", 1}}) {
+    OtpInput otp(4);
+    otp.set(text);
+    for (const bool focused : {false, true}) {
+      gpui::Scene scene;
+      otp.paint(scene, dialog_id, {0, 0, list_width, row_height}, theme, focused);
+      REQUIRE(scene.nodes.size() == 5 && scene.nodes[0].activeDescendant == dialog_id + 1 + current);
+      for (size_t i = 0; i < 4; ++i)
+        REQUIRE((scene.nodes.at(i + 1).borderWidth > 1) == (focused && i == current));
+    }
+  }
+}
+void removed_unread() {
+  using namespace regression_case;
+  // The list has key_count rows that were read and three that were not.
+  constexpr Id next = key_count + 1;
+  const auto unread_after = [&](size_t start, size_t remove, const std::vector<Row>& insert) {
+    MessageScroller list;
+    list.resize(list_height);
+    REQUIRE(list.append(numbered(key_count)));
+    list.seek(0);
+    REQUIRE(list.append(std::array{Row{next, row_height}, Row{next + 1, row_height}, Row{next + 2, row_height}}));
+    REQUIRE(list.unread() == 3 && list.splice(start, remove, insert));
+    REQUIRE(!list.following_tail());
+    return list.unread();
+  };
+  const Row added{large_row, row_height}, last{next + 2, row_height};
+  REQUIRE(unread_after(key_count, 3, {}) == 0);
+  REQUIRE(unread_after(key_count + 2, 1, {}) == 2);
+  REQUIRE(unread_after(key_count - 1, 2, {}) == 2);
+  REQUIRE(unread_after(key_count - 1, 4, {}) == 0);
+  // Changes to rows that were read leave the count alone.
+  REQUIRE(unread_after(1, 1, {}) == 3);
+  REQUIRE(unread_after(0, 0, {added}) == 3);
+  REQUIRE(unread_after(key_count, 0, {added}) == 3);
+  // Replacing an unread row keeps it unread, also when a reload keeps its key.
+  REQUIRE(unread_after(key_count, 1, {added}) == 3);
+  REQUIRE(unread_after(key_count + 1, 0, {added}) == 4);
+  REQUIRE(unread_after(key_count - 1, 4, {added, last}) == 1);
+  const std::array reordered{Row{key_count, row_height}, Row{next + 1, row_height}, Row{next, row_height}, last};
+  MessageScroller list;
+  list.resize(list_height);
+  REQUIRE(list.append(numbered(key_count)));
+  list.seek(0);
+  REQUIRE(list.append(std::array{reordered[2], reordered[1], last}));
+  REQUIRE(list.splice(key_count - 1, 4, reordered) && list.unread() == 3);
+  REQUIRE(list.reconcile(next, added.key) && list.unread() == 3);
+  REQUIRE(list.splice(key_count + 1, 1, {}) && list.unread() == 2);
+}
+void reentrant_copy() {
+  TextSelection selection;
+  auto first = std::make_shared<Document>();
+  first->display = "one";
+  auto second = std::make_shared<Document>();
+  second->display = "two";
+  selection.attach_lazy(0, 1, [&] {
+    selection.detach(1);
+    selection.detach(2);
+    selection.attach(0, 3, first);
+    return first;
+  });
+  selection.attach(1, 2, second);
+  REQUIRE(selection.copy({2, 3}, {1, 0}) == "one\ntwo");
+  REQUIRE(selection.copy({1, 0}, {2, 3}).empty());
+  REQUIRE(selection.copy({3, 0}, {3, 3}) == "one");
+}
+void held_enter() {
+  WindowRoot root;
+  auto owner = std::make_shared<int>();
+  std::vector<DialogChangeReason> answers;
+  auto open = [&] {
+    Panel panel{{regression_case::dialog_id, Layer::alert, {1, 2}}, owner};
+    panel.changed = [&](DialogChangeReason reason) {
+      answers.push_back(reason);
+    };
+    return root.open(std::move(panel));
+  };
+  for (const Id button : {1, 2})
+    for (const unsigned code : {regression_case::option_key, regression_case::space_key}) {
+      const auto alert = open();
+      REQUIRE(root.focus().focus(button, true));
+      auto press = key(code);
+      press.repeat = true;
+      REQUIRE(root.route(press, button) && alert.active() && answers.empty());
+      press.repeat = false;
+      REQUIRE(root.route(press, button) && !alert.active() && answers.size() == 1);
+      REQUIRE(answers.front() == (button == 1 ? DialogChangeReason::confirm : DialogChangeReason::cancel));
+      answers.clear();
+    }
 }
 void code_indentation() {
   // The spaces that stand for a tab used to map to the end of a later line.
@@ -1255,6 +1617,53 @@ void interrupted_flows(gpui::TextSystem& sys) {
   REQUIRE(wide.hit(caret.x + 1, caret.y + 2) == last);
   REQUIRE(std::abs(wide.selection({last, last + 1}).at(0).x - caret.x) < caret_tolerance);
 }
+void compact_edits(gpui::TextSystem& sys) {
+  using namespace regression_case;
+  constexpr size_t depth = 100;
+  constexpr float outer = 320;
+  constexpr float height = 120;
+  Counting counter(sys);
+  Input input(counter, outer, true);
+  input.commit(sentences(depth));
+  const gpui::Rect box{0, 0, outer, height};
+  auto frame = [&](float w) {
+    auto editor = input.present(1, w, height);
+    editor.bounds = box;
+    gpui::Scene scene;
+    input.paint_editor(scene, std::move(editor), 2);
+  };
+  frame(outer);
+  counter.calls = 0;
+  frame(outer);
+  frame(Input::editor_content(box).w);
+  REQUIRE(counter.calls == 0);
+  input.select({0, input.model().text().size()});
+  input.commit("short");
+  const gpui::TextClient& host = input.model();
+  REQUIRE(!host.can_undo() && input.model().can_undo());
+  REQUIRE(input.undo() && input.model().text() == sentences(depth));
+  REQUIRE(input.redo() && input.model().text() == "short");
+  Input field(sys, outer);
+  for (size_t i = 0; i <= depth; ++i)
+    field.commit("a");
+  for (size_t i = 0; i < depth; ++i)
+    REQUIRE(field.undo());
+  REQUIRE(!field.undo() && !field.model().can_undo() && field.model().text() == "a");
+  REQUIRE(field.model().can_redo() && field.redo());
+  field.mark(gpui::TextRange{0, 1}, "b", {1, 1});
+  REQUIRE(!field.redo() && field.undo() && field.model().can_redo());
+  field.mark(gpui::TextRange{0, 1}, "b", {1, 1});
+  field.mark({}, "cc", {2, 2});
+  field.commit("xyz");
+  REQUIRE(!field.redo() && field.model().text() == "xyza");
+  REQUIRE(field.undo() && field.model().text() == "aa");
+  REQUIRE(field.redo() && field.model().text() == "xyza");
+  field.mark({}, "c", {1, 1});
+  REQUIRE(field.handle({Kind::backspace}) && field.model().text() == "xyza");
+  REQUIRE(field.handle({Kind::backspace}) && field.handle({Kind::backspace}));
+  REQUIRE(field.model().text() == "xa" && field.undo() && field.model().text() == "xyza");
+  REQUIRE(field.redo() && field.model().text() == "xa");
+}
 void flow_regressions(gpui::TextSystem& sys) {
   Counting counter(sys);
   gpui::LayoutCache cache(counter);
@@ -1470,8 +1879,140 @@ void masked_geometry(gpui::TextSystem& sys) {
     });
   }
 }
+void alternate_graph(gpui::TextSystem& sys) {
+  using namespace regression_case;
+  Input words(sys, width);
+  words.commit("one two");
+  auto arrow = key(left, true);
+  arrow.alt = true;
+  REQUIRE(!words.handle(arrow) && words.model().selection().first == words.model().text().size());
+  arrow.alt = false;
+  REQUIRE(words.handle(arrow) && words.model().selection().first == 4);
+  // AltGr arrives as Ctrl+Alt. It used to select all or undo before the letter.
+  for (const unsigned code : {'A', 'Z', 'Y'}) {
+    Input input(sys, width);
+    input.commit("one ");
+    input.commit("two ");
+    auto stroke = key(code, true);
+    stroke.alt = true;
+    REQUIRE(!input.handle(stroke));
+    Event letter{Kind::input};
+    letter.text = "\xc4\x85";
+    REQUIRE(input.handle(letter) && input.model().text() == "one two \xc4\x85");
+    REQUIRE(input.handle(key('A', true)) && input.model().selection().first == 0);
+  }
+}
+void wrapped_line_ends(gpui::TextSystem& sys) {
+  using namespace regression_case;
+  // Long documents keep one layout for each paragraph.
+  std::string document = "alpha beta gamma delta epsilon zeta";
+  for (int i = 0; i < option_count; ++i)
+    document += "\nrow";
+  for (const auto& text : {std::string("alpha beta gamma delta epsilon zeta"), std::string(key_count, 'a'), document}) {
+    Input input(sys, list_width, true);
+    input.focus(true);
+    input.commit(text);
+    input.viewport_size(list_width, list_height);
+    const auto rows = input.model().shaped().lines();
+    REQUIRE(rows.size() > 2 && rows[0].next == rows[1].first);
+    const auto second = rows[1].first;
+    auto on_first_row = [&] {
+      gpui::Scene scene;
+      input.paint(scene, field_id, {0, 0, list_width, list_height});
+      const auto& drawn = scene.nodes.back().bounds;
+      REQUIRE(drawn.w == 1 && drawn.x == input.candidate().x && drawn.right() <= list_width);
+      return input.model().selection().first == second && drawn.y == rows[0].top;
+    };
+    // End stays on its line however often it is pressed.
+    input.select({0, 0});
+    REQUIRE(input.handle(key(end_key)) && on_first_row());
+    input.viewport_size(list_width, rows[0].height);
+    input.focus(false);
+    input.focus(true);
+    REQUIRE(input.candidate().y == rows[0].top && input.scroll_offset() == 0);
+    input.viewport_size(list_width, list_height);
+    REQUIRE(input.handle(key(end_key)) && on_first_row());
+    REQUIRE(input.handle(key(home_key)) && input.model().selection().first == 0);
+    // So does a click beside the line.
+    const auto middle = rows[0].top + rows[0].height / 2;
+    input.handle(key(end_key));
+    const auto place = input.candidate();
+    input.select({0, 0});
+    input.pointer(Kind::down, place.x + 1, middle);
+    input.pointer(Kind::up, place.x + 1, middle);
+    REQUIRE(on_first_row() && input.candidate() == place);
+    // Vertical movement starts from the line that shows the caret.
+    REQUIRE(input.handle(key(down_key)) && input.candidate().y == rows[1].top);
+    REQUIRE(input.handle(key(up_key)) && input.candidate().y == rows[0].top);
+    // Another change shows the same offset on the lower line.
+    input.select({0, 0});
+    REQUIRE(input.handle(key(end_key)) && on_first_row());
+    input.select({second, second});
+    REQUIRE(!on_first_row() && input.candidate().y == rows[1].top);
+    // Extending a selection covers exactly the first line.
+    input.select({0, 0});
+    REQUIRE(input.handle(key(end_key, false, true)));
+    REQUIRE(input.model().selection().first == 0 && input.model().selection().last == second);
+    REQUIRE(input.candidate().y == rows[0].top);
+    // Typing at the end of the line inserts at the same offset.
+    input.select({0, 0});
+    input.handle(key(end_key));
+    Event letter{Kind::input};
+    letter.text = "x";
+    REQUIRE(input.handle(letter) && input.model().text()[second] == 'x');
+  }
+  // Home moves to the left edge, where a line of right-to-left text ends.
+  std::string hebrew;
+  for (int i = 0; i < key_count; ++i)
+    hebrew += "\xd7\xa9";
+  Input input(sys, list_width, true);
+  input.commit(hebrew);
+  const auto rows = input.model().shaped().lines();
+  input.select({2, 2});
+  for (int i = 0; i < 2; ++i) {
+    REQUIRE(input.handle(key(home_key)) && input.model().selection().first == rows[1].first);
+    REQUIRE(input.candidate().y == rows[0].top && input.candidate().x < 1);
+  }
+}
 void sideways_fields(gpui::TextSystem& sys) {
   using namespace regression_case;
+  for (bool multiline : {false, true}) {
+    const std::string raw = "a\r\nb";
+    const auto expected = multiline ? raw : "ab";
+    Input field(sys, width, multiline);
+    field.commit(raw);
+    REQUIRE(field.model().text() == expected);
+    field.select({0, expected.size()});
+    Event typed{Kind::input};
+    typed.text = raw;
+    REQUIRE(field.handle(typed) && field.model().text() == expected);
+    typed.kind = Kind::replace_text;
+    REQUIRE(field.handle(typed) && field.model().text() == expected);
+    field.select({0, expected.size()});
+    field.mark({}, raw, {4, 4});
+    REQUIRE(field.model().text() == expected && field.model().selection().last == expected.size());
+  }
+  Input marked(sys, width);
+  marked.mark({}, "a\r\nb", {4, 4});
+  REQUIRE(marked.handle(key(option_key)) && marked.model().text() == "ab");
+  REQUIRE(marked.model().selection().first == 2);
+  marked.mark({}, "\U0001f600\nx", {2, 4});
+  REQUIRE(marked.model().selected_text() == "x");
+  marked.cancel();
+  REQUIRE(marked.model().text() == "ab");
+  fails<std::out_of_range>([&] {
+    marked.mark({}, "a\n", {2, 1});
+  });
+  Input rtl(sys, list_width);
+  const std::string hebrew = "אבגדהוזחטיכלמנסעפצקרשתאבגדהוזחטיכלמנסעפצקרשת";
+  rtl.commit(hebrew);
+  rtl.select({0, 0});
+  const auto presented = rtl.present(field_id, list_width, field_height);
+  REQUIRE(presented.text == hebrew && presented.runs.size() == 1 && presented.runs[0].last == hebrew.size());
+  const auto rendered =
+      sys.shape_styled({presented.text, list_width, false, presented.fontSize, false, presented.runs});
+  REQUIRE(rtl.horizontal_offset() > 0 && rtl.candidate().x < list_width);
+  REQUIRE(std::abs(rendered->caret(0).x - rtl.candidate().x) < 1);
   const Rect field{left, 0, list_width, field_height};
   // The last node is the caret of a focused field without a selection.
   auto caret = [&](Input& input) {
@@ -1502,12 +2043,14 @@ void sideways_fields(gpui::TextSystem& sys) {
     input.paint_editor(painted, std::move(edit), field_id + 1);
     REQUIRE(painted.nodes.size() == 3 && !painted.nodes.front().paintText);
     const auto& content = painted.nodes[1];
+    REQUIRE(content.clip == Input::editor_content(field));
     REQUIRE(content.text == display && content.clip && content.bounds.x < field.x);
     REQUIRE(painted.nodes.back().bounds.right() <= content.clip->right());
     const auto scene = caret(input);
     REQUIRE(scene.nodes[1].text == display);
     const auto offset = input.horizontal_offset();
     const auto hit = input.model().shaped().hit(offset + 1, 1);
+    REQUIRE(input.hit_test(1, 1) == hit);
     input.pointer(Kind::down, 1, 1);
     input.pointer(Kind::up, 1, 1);
     REQUIRE(hit > 0 && input.model().selection().first == hit);
@@ -1564,12 +2107,77 @@ void sideways_fields(gpui::TextSystem& sys) {
 }
 #endif
 }  // namespace
+void compact_storage() {
+  using namespace regression_case;
+  constexpr size_t bytes = 65536;
+  const auto doc = markdown(std::string(bytes, 'x'));
+  REQUIRE(doc.source_bytes.storage_bytes() + doc.source_ends.storage_bytes() < bytes);
+  REQUIRE(doc.source_bytes[bytes] == bytes && doc.source_ends[bytes - 1] == bytes);
+  auto it = doc.source_bytes.begin();
+  REQUIRE(*it++ == 0 && *it == 1);
+  bool rejected = false;
+  try {
+    (void)doc.source_ends.at(bytes);
+  } catch (const std::out_of_range&) {
+    rejected = true;
+  }
+  REQUIRE(rejected);
+  SourceOffsets offsets;
+  offsets.append(0, 0, true);
+  offsets.append(2, 1, false);
+  offsets.append(1, 3, true);
+  offsets.pop_back();
+  REQUIRE(offsets[1] == 1);
+  offsets.pop_back();
+  offsets.pop_back();
+  REQUIRE(offsets.empty());
+
+  std::vector<Option> options{{1, "one"}, {2, "two"}};
+  const auto* storage = options.data();
+  Choices choices(ChoiceMode::select);
+  choices.reset(std::move(options));
+  REQUIRE(choices.items().data() == storage);
+  Select select;
+  select.reset(choices.items());
+  try {
+    select.reset({{1, "duplicate"}, {1, "duplicate"}});
+    REQUIRE(false);
+  } catch (const std::invalid_argument&) {
+    REQUIRE(select.open());
+  }
+  MessageScroller list;
+  list.resize(list_height);
+  REQUIRE(list.append(numbered(key_count)));
+  list.wheel(-row_height);
+  const std::array extra{Row{key_count + 1, row_height}};
+  REQUIRE(list.append(extra));
+  const auto generation = list.generation();
+  const std::array replacement{Row{key_count + 1, 2 * row_height}};
+  REQUIRE(list.splice(key_count, 1, replacement));
+  REQUIRE(list.unread() == 1 && list.generation() != generation);
+  REQUIRE(!list.remeasure(generation, extra));
+  const std::array invalid{Row{key_count + 1, 0}};
+  REQUIRE(!list.splice(key_count, 1, invalid));
+  REQUIRE(list.unread() == 1);
+}
 void regressions() {
+  compact_storage();
+  shared_control_events();
   keyboard_controls();
   coinciding_thumbs();
   slider_callbacks();
   separators();
   resting_thumb();
+  short_conversation();
+  shrinking_row();
+  held_enter();
+  theme_modes();
+  mirrored_slider();
+  code_focus();
+  removed_unread();
+  reentrant_copy();
+  returning_tail();
+  code_nul();
   code_indentation();
   hovering();
   random_splices();
@@ -1582,6 +2190,8 @@ void regressions() {
 #ifdef GPUI_HAS_WINDOWS
   const auto sys = gpui::windows_text();
   masked_geometry(*sys);
+  alternate_graph(*sys);
+  wrapped_line_ends(*sys);
   sideways_fields(*sys);
   compositions(*sys);
   carets(*sys);
@@ -1591,6 +2201,7 @@ void regressions() {
   random_views(*sys);
   visible_flows(*sys);
   interrupted_flows(*sys);
+  compact_edits(*sys);
   flow_regressions(*sys);
   inline_flows(*sys);
 #endif

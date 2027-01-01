@@ -1,5 +1,6 @@
 #include <bit>
 #include "key_codes.h"
+#include <gpui_kit/events.h>
 #include <gpui_kit/text.h>
 #include <md4c.h>
 
@@ -17,6 +18,24 @@ extern "C" {
 #include <entity.h>
 }
 namespace gpui_kit {
+void SourceOffsets::append(size_t count, size_t value, bool linear) {
+  if (!count)
+    return;
+  if (runs.empty() || runs.back().linear != linear ||
+      runs.back().value + (linear ? length - runs.back().first : 0) != value)
+    runs.push_back({length, value, linear});
+  length += count;
+}
+void SourceOffsets::pop_back() {
+  if (--length == runs.back().first)
+    runs.pop_back();
+}
+size_t SourceOffsets::at(size_t index) const {
+  if (index >= length)
+    throw std::out_of_range("source offset");
+  const auto& run = *std::prev(std::ranges::upper_bound(runs, index, {}, &Run::first));
+  return run.value + (run.linear ? index - run.first : 0);
+}
 namespace {
 constexpr auto max_source_bytes = 65536;
 constexpr auto comment_color = 0x8192a3u;
@@ -42,13 +61,43 @@ constexpr auto payload_mask = 0x3f;
 constexpr auto editor_padding = 12;
 }  // namespace
 
+void Input::filter_line_breaks(std::string& s, gpui::TextRange* relative) const {
+  if (multiline || s.find_first_of("\r\n") == s.npos)
+    return;
+  if (relative) {
+    if (relative->first > relative->last)
+      throw std::out_of_range("marked selection");
+    // The IME reports offsets in UTF-16 units of the unfiltered string.
+    const auto original = *relative;
+    size_t units = 0;
+    for (char c : s) {
+      if (gpui::is_utf8_continuation(c))
+        continue;
+      if (c == '\r' || c == '\n') {
+        if (units < original.first)
+          --relative->first;
+        if (units < original.last)
+          --relative->last;
+      }
+      units += static_cast<unsigned char>(c) >= four_byte_prefix ? 2 : 1;
+    }
+  }
+  std::erase_if(s, [](char c) {
+    return c == '\r' || c == '\n';
+  });
+}
+void Input::mark(std::optional<gpui::TextRange> utf16, std::string s, gpui::TextRange relative) {
+  filter_line_breaks(s, &relative);
+  interrupt();
+  client.compose(utf16, std::move(s), relative);
+  if (!client.composition())
+    spelling.clear();
+  reveal();
+}
 void Input::commit(std::string s) {
   interrupt();
-  if (!multiline)
-    std::erase_if(s, [](char c) {
-      return c == '\r' || c == '\n';
-    });
-  client.commit(std::move(s));
+  filter_line_breaks(s);
+  client.change(std::move(s));
   spelling.clear();
   reveal();
 }
@@ -70,7 +119,7 @@ bool Input::handle(const gpui::Event& e) {
     commit(e.text);
     return true;
   }
-  if (e.kind != Kind::key_down)
+  if (!is_binding_key(e))
     return false;
   if (client.composition() && e.code != key_code::enter && e.code != key_code::escape)
     return false;
@@ -91,7 +140,7 @@ bool Input::handle(const gpui::Event& e) {
     return true;
   }
   if (e.code == key_code::enter && client.composition()) {
-    client.unmark();
+    client.finish();
     interrupt();
     spelling.clear();
     reveal();
@@ -116,29 +165,40 @@ void Input::viewport_size(float w, float h) {
   viewport = h;
   reveal();
 }
+void Input::prepare_view(float width, float height, bool allow_pan) {
+  viewport_size(width, height);
+  if (allow_pan && !wrap && !pans) {
+    pans = true;
+    pan();
+  }
+}
 std::string Input::display_text() const {
   return masked ? std::string(client.shaped().stops().size() - 1, '*') : client.text();
 }
 gpui::Element Input::present(gpui::Id id, float w, float cap) {
-  viewport_size(multiline ? w : w - editor_padding, cap - editor_padding);
+  // Hosts can pass content width or full editor width. Only reuse the
+  // painted inset when the same editor was actually laid out at this width.
+  const bool full_box = multiline && painted_id == id && painted_width == w;
+  painted_id.reset();
+  const float width = full_box ? editor_content({0, 0, w, cap}).w : w;
+  prepare_view(multiline ? width : w - editor_padding, cap - editor_padding, !multiline);
   const auto& shape = client.shaped();
   gpui::Element e{id, {0, 0, w, std::min(cap, shape.height() + editor_padding)}, display_text(), gpui::Role::edit};
-  if (!multiline && !pans) {
-    pans = true;
-    pan();
-  }
   if (!multiline && across > 0) {
-    // A single edit element has no child transform. Collapse the clipped prefix
-    // into a spacer, retaining the complete display value for accessibility.
+    // Keep the full accessible value. In a right-to-left line the clipped
+    // left edge is the logical suffix, not the prefix.
     auto first = shape.hit(across, 0);
+    const bool reversed = !masked && shape.caret(0).x > shape.caret(e.text.size()).x;
     if (shape.caret(first).x < across)
-      first = shape.adjacent_stop(first, true);
+      first = shape.adjacent_stop(first, !reversed);
     const auto& stops = shape.stops();
     const auto count = masked ? static_cast<size_t>(std::ranges::lower_bound(stops, first) - stops.begin()) : first;
-    if (count) {
-      gpui::TextRun prefix{0, count};
-      prefix.object = gpui::InlineMetrics{std::max(0.f, shape.caret(first).x - across), 0, 0};
-      e.runs.push_back(std::move(prefix));
+    gpui::TextRun hidden{reversed ? count : 0, reversed ? e.text.size() : count};
+    if (hidden.first < hidden.last) {
+      if (reversed)
+        across = shape.caret(first).x;
+      hidden.object = gpui::InlineMetrics{std::max(0.f, shape.caret(first).x - across), 0, 0};
+      e.runs.push_back(std::move(hidden));
     }
   }
   e.wrap = wrap;
@@ -256,11 +316,8 @@ struct Parser {
   void add(std::string_view s, size_t offset, bool original = false, size_t end = 0) {
     if (original) {
       // Each displayed byte is one source byte.
-      const auto first = static_cast<ptrdiff_t>(doc.display.size());
-      doc.source_bytes.resize(doc.display.size() + s.size());
-      doc.source_ends.resize(doc.display.size() + s.size());
-      std::iota(doc.source_bytes.begin() + first, doc.source_bytes.end(), offset);
-      std::iota(doc.source_ends.begin() + first, doc.source_ends.end(), offset + 1);
+      doc.source_bytes.append(s.size(), offset, true);
+      doc.source_ends.append(s.size(), offset + 1, true);
       doc.display += s;
       return;
     }
@@ -283,10 +340,21 @@ struct Parser {
     cursor = end = std::max(offset, end);
     substitute(s, offset, end);
   }
+  // Text inside code can still contain NUL characters.
+  void add_source(std::string_view s, size_t offset) {
+    for (auto nul = s.find('\0'); nul != s.npos; nul = s.find('\0')) {
+      add(s.substr(0, nul), offset, true);
+      offset += nul;
+      substitute(replacement, offset, offset + 1);
+      ++offset;
+      s.remove_prefix(nul + 1);
+    }
+    add(s, offset, true);
+  }
   // Map every displayed byte to the whole source construct it came from.
   void substitute(std::string_view s, size_t first, size_t last) {
-    doc.source_bytes.insert(doc.source_bytes.end(), s.size(), first);
-    doc.source_ends.insert(doc.source_ends.end(), s.size(), last);
+    doc.source_bytes.append(s.size(), first, false);
+    doc.source_ends.append(s.size(), last, false);
     doc.display += s;
   }
   // The parser expands the indentation of a code line into spaces of its own.
@@ -439,6 +507,9 @@ struct Parser {
         p.add(type == MD_TEXT_BR ? "\n" : " ", p.cursor);
         return;
       }
+      // MD4C reports a NUL in a code block here and again with the next text.
+      if (p.in_code && type == MD_TEXT_NULLCHAR)
+        return;
       auto base = std::bit_cast<uintptr_t>(p.doc.source.data());
       auto offset = std::bit_cast<uintptr_t>(s) - base;
       bool original = offset <= p.doc.source.size() && n <= p.doc.source.size() - offset;
@@ -451,8 +522,10 @@ struct Parser {
         p.add("�", p.cursor, false, std::min(p.cursor + 1, p.doc.source.size()));
       else if (type == MD_TEXT_ENTITY && original)
         p.substitute(decode_entity({s, n}), offset, offset + n);
+      else if (original)
+        p.add_source({s, n}, offset);
       else
-        p.add({s, n}, original ? offset : p.cursor, original);
+        p.add({s, n}, p.cursor);
       if (original)
         p.cursor = offset + n;
     });
@@ -482,7 +555,7 @@ Document markdown(std::string source, const MarkdownExtensions& ext) {
       std::rethrow_exception(p.error);
     throw std::runtime_error("markdown parse failed");
   }
-  p.doc.source_bytes.push_back(p.doc.source.size());
+  p.doc.source_bytes.append(1, p.doc.source.size(), true);
   for (auto& node : p.doc.nodes) {
     auto a = node.display.first, b = node.display.last;
     node.source.first = p.doc.source_bytes.at(a);
@@ -715,6 +788,7 @@ void TextSelection::attach(size_t order, gpui::Id key, std::shared_ptr<const Doc
 void TextSelection::attach_lazy(size_t order, gpui::Id key, std::function<std::shared_ptr<const Document>()> load) {
   if (!load)
     throw std::invalid_argument("document loader");
+  auto loader = std::make_shared<const Entry::Loader>(std::move(load));
   auto existing = orders.find(key);
   auto occupied = entries.find(order);
   if (occupied != entries.end() && occupied->second.key != key) {
@@ -739,7 +813,7 @@ void TextSelection::attach_lazy(size_t order, gpui::Id key, std::function<std::s
   } else if (existing != orders.end() && existing->second != order)
     entries.erase(existing->second);
   orders[key] = order;
-  entries.insert_or_assign(order, Entry{key, std::move(load)});
+  entries.insert_or_assign(order, Entry{key, std::move(loader)});
 }
 std::string TextSelection::copy(Endpoint a, Endpoint b, bool raw) const {
   auto find = [&](auto k) {
@@ -752,17 +826,18 @@ std::string TextSelection::copy(Endpoint a, Endpoint b, bool raw) const {
     std::swap(first, last);
     std::swap(a, b);
   }
+  // Loaders may detach or reorder entries, including their own.
+  const std::vector<std::pair<size_t, Entry>> snapshot(first, std::next(last));
   std::string result;
-  for (auto i = first;; ++i) {
-    auto doc = i->second.load();
+  for (const auto& entry : snapshot) {
+    auto doc = (*entry.second.load)();
     if (!doc)
       return {};
     auto& d = *doc;
-    if (i != first)
+    if (entry.first != snapshot.front().first)
       result += '\n';
-    result += d.copy({i == first ? a.byte : 0, i == last ? b.byte : d.display.size()}, raw);
-    if (i == last)
-      break;
+    result +=
+        d.copy({entry.second.key == a.key ? a.byte : 0, entry.second.key == b.key ? b.byte : d.display.size()}, raw);
   }
   return result;
 }

@@ -10,7 +10,6 @@ constexpr auto caret_color = 0x399ed0;
 constexpr auto selection_opacity = .45f;
 constexpr auto selection_color = 0x447bba;
 constexpr auto horizontal_padding = 12;
-constexpr auto horizontal_inset = 24;
 constexpr auto vertical_padding = 6;
 constexpr auto ascii_tilde = 126;
 constexpr auto ascii_space = 32;
@@ -533,7 +532,7 @@ gpui::TextRange Input::visible_bytes(float height) const {
   return document->between(scroll, scroll + height);
 }
 void Input::paint(gpui::Scene& scene, gpui::Id id, gpui::Rect box, bool accessibility) {
-  viewport_size(box.w, box.h);
+  prepare_view(box.w, box.h, true);
   gpui::Element root{id, box, masked ? display_text() : "", masked ? gpui::Role::edit : gpui::Role::group};
   root.paintText = false;
   root.automationId = "input-" + std::to_string(id);
@@ -544,6 +543,12 @@ void Input::paint(gpui::Scene& scene, gpui::Id id, gpui::Rect box, bool accessib
   scene.add(std::move(root));
   paint_contents(scene, id, box, {}, id + 1);
 }
+gpui::Rect Input::editor_content(gpui::Rect box) {
+  return {box.x + horizontal_padding,
+          box.y + vertical_padding,
+          std::max(1.f, box.w - 2 * horizontal_padding),
+          std::max(0.f, box.h - 2 * vertical_padding)};
+}
 void Input::paint_editor(gpui::Scene& scene, gpui::Element editor, gpui::Id first_child) {
   const auto box = editor.bounds;
   const auto id = editor.id;
@@ -552,19 +557,14 @@ void Input::paint_editor(gpui::Scene& scene, gpui::Element editor, gpui::Id firs
   if (masked)
     editor.text = display_text();
   scene.add(std::move(editor));
-  gpui::Rect inner{box.x + horizontal_padding,
-                   box.y + vertical_padding,
-                   std::max(1.f, box.w - horizontal_inset),
-                   std::max(0.f, box.h - 2 * vertical_padding)};
-  viewport_size(inner.w, inner.h);
+  const auto inner = editor_content(box);
+  prepare_view(inner.w, inner.h, true);
   paint_contents(scene, id, inner, color, first_child);
+  painted_id = id;
+  painted_width = box.w;
 }
 void Input::paint_contents(
     gpui::Scene& scene, gpui::Id id, gpui::Rect box, std::optional<unsigned> foreground, gpui::Id next) {
-  if (!wrap && !pans) {
-    pans = true;
-    pan();
-  }
   auto& shape = client.shaped();
   auto add = [&](gpui::Rect r, std::string value, unsigned color, float alpha) {
     r.x += box.x - across;
@@ -603,7 +603,7 @@ void Input::paint_contents(
   } else
     add({0, 0, box.w + across, shape.height()}, display_text(), 0, 1);
   if (blink({}) && selected.first == selected.last) {
-    auto r = shape.caret(selected.first);
+    auto r = caret(selected.first);
     r.w = 1;
     add(r, "", caret_color, 1);
   }

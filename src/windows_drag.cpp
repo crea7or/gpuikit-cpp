@@ -18,7 +18,7 @@ bool detail::track_menu(const NativeMenu& commands, HWND owner, int x, int y, de
     if (!menu)
       throw std::runtime_error("popup allocation");
     for (auto& item : list) {
-      if (item.title.empty() && item.children.empty()) {
+      if (NativeMenu::is_separator(item)) {
         if (!AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr))
           throw std::runtime_error("menu separator");
         continue;

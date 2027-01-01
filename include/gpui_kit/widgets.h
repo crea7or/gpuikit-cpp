@@ -65,7 +65,7 @@ struct SliderState {
   bool undecided = false;
   float press_x = 0;
   bool handle(const gpui::Event&, Rect, bool rtl = false);
-  void paint(gpui::Scene&, Id, Rect, const ThemeTokens&, std::string label) const;
+  void paint(gpui::Scene&, Id, Rect, const ThemeTokens&, std::string label, bool rtl = false) const;
 };
 struct Switch {
   Checkbox value;
@@ -75,7 +75,6 @@ struct Switch {
 };
 class Select {
   Choices options{ChoiceMode::select};
-  std::vector<Option> items;
   Scrollbar scroll;
   bool showing = false;
   bool reveal = false;
@@ -84,6 +83,7 @@ class Select {
   void reset(std::vector<Option>);
   bool open();
   bool handle(const gpui::Event&);
+  bool handle(const gpui::Event&, Id target);
   std::optional<Id> value() const;
   bool expanded() const { return showing; }
   void paint(gpui::Scene&, Id, Rect trigger, Rect viewport, const ThemeTokens&);

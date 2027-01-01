@@ -2,6 +2,7 @@
 #include <gpui/ui.h>
 
 #include <unordered_map>
+#include <unordered_set>
 namespace gpui_kit {
 namespace scroll_defaults {
 inline constexpr auto fade_end_ms = 2200;
@@ -65,7 +66,8 @@ class MessageScroller : public MessageScrollerOptions {
   std::unordered_map<gpui::Id, uint64_t> measured;
   Scrollbar bar;
   std::optional<gpui::Rect> track;
-  size_t unseen = 0;
+  std::unordered_set<gpui::Id> unseen;
+  float last_thumb_y = 0;
   float progress = 0;
   size_t first(double y) const;
   void restore(double desired);
@@ -92,7 +94,7 @@ class MessageScroller : public MessageScrollerOptions {
   void seek(double y);
   bool jump(gpui::Id key);
   bool reconcile(gpui::Id temporary, gpui::Id permanent);
-  size_t unread() const { return unseen; }
+  size_t unread() const { return unseen.size(); }
   size_t measure(uint64_t layout_revision,
                  size_t budget,
                  const std::function<double(gpui::Id)>&,
@@ -102,7 +104,7 @@ class MessageScroller : public MessageScrollerOptions {
   float transition(std::chrono::milliseconds, bool reduced = false);
   void end() {
     search.reset();
-    unseen = 0;
+    unseen.clear();
     tail = true;
     position = limit();
   }

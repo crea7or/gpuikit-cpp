@@ -14,7 +14,12 @@ constexpr auto option_height = 32.f;
 constexpr auto toggle_duration_ms = 160;
 constexpr auto thumb_radius = 8;
 constexpr auto thumb_diameter = 16;
-constexpr auto slider_intervals = 100;
+double track_fraction(double f, bool rtl) {
+  return rtl ? 1 - f : f;
+}
+float thumb_center(const Slider& mapping, double value, Rect box, bool rtl) {
+  return box.x + static_cast<float>(track_fraction(mapping.fraction(value), rtl)) * box.w;
+}
 constexpr auto window_radius = 6;
 constexpr auto resize_border = 8;
 constexpr auto tooltip_gap = 5;
@@ -164,8 +169,13 @@ bool WindowRoot::route(const gpui::Event& e, Id target, Input* editor, const std
     cancel_tooltip();
   if (editor && (s->stack.empty() || s->focus.focus() == target) && editor->handle(e))
     return true;
-  if (e.kind == Kind::key_down && e.code == key_code::enter && suggestion && suggestion())
-    return true;
+  if (e.kind == Kind::key_down && !is_binding_key(e))
+    return false;
+  if (e.keyboard_click() && e.code == key_code::enter && suggestion) {
+    auto accept = suggestion;
+    if (e.repeat || accept())
+      return true;
+  }
   if (s->stack.empty())
     return false;
   auto& entry = s->stack.back();
@@ -181,7 +191,7 @@ bool WindowRoot::route(const gpui::Event& e, Id target, Input* editor, const std
       s->invalidate();
       return true;
     }
-    if (e.code == key_code::enter || e.code == key_code::space)
+    if (e.keyboard_click())
       target = s->focus.focus();
     else
       return false;
@@ -194,9 +204,12 @@ bool WindowRoot::route(const gpui::Event& e, Id target, Input* editor, const std
     if (target != p.layer.key)
       s->focus.focus(target, false);
     return false;
-  } else if (e.kind != Kind::activate && e.kind != Kind::up)
+  } else if (!is_direct_activation(e))
     return false;
   if (p.layer.kind == Layer::alert) {
+    // The key that opened the alert may still be held down. It must not answer.
+    if (e.repeat && (target == p.layer.controls.front() || target == p.layer.controls.back()))
+      return true;
     if (target == p.layer.controls.front()) {
       s->dismiss(token, DialogChangeReason::confirm);
       return true;
@@ -312,9 +325,7 @@ bool SliderState::handle(const gpui::Event& e, Rect box, bool rtl) {
   }
   if (box.w <= 0)
     return false;
-  auto f = std::clamp(double((e.x - box.x) / box.w), 0., 1.);
-  if (rtl)
-    f = 1 - f;
+  const auto f = track_fraction(std::clamp(double((e.x - box.x) / box.w), 0., 1.), rtl);
   if (e.kind == Kind::down) {
     captured = true;
     press_x = e.x;
@@ -322,10 +333,10 @@ bool SliderState::handle(const gpui::Event& e, Rect box, bool rtl) {
     active = second && std::abs(mapping.fraction(*second) - f) < std::abs(mapping.fraction(first) - f) ? 1 : 0;
   }
   double next{};
-  if (e.kind == Kind::key_down) {
+  if (is_binding_key(e)) {
     const auto current = active && second ? *second : first;
-    auto range = *mapping.present(1, {}, current).range;
-    auto delta = range.step > 0 ? range.step : (range.maximum - range.minimum) / slider_intervals;
+    const auto range = mapping.accessible_range(current);
+    const auto delta = range.step;
     if (e.code == key_code::home)
       next = range.minimum;
     else if (e.code == key_code::end)
@@ -343,8 +354,7 @@ bool SliderState::handle(const gpui::Event& e, Rect box, bool rtl) {
     if (e.kind == Kind::up)
       captured = false;
     if (undecided) {
-      const auto center = mapping.fraction(first);
-      const auto thumb_x = box.x + static_cast<float>(rtl ? 1 - center : center) * box.w;
+      const auto thumb_x = thumb_center(mapping, first, box, rtl);
       // Track clicks jump immediately. Inside the thumb, ignore the grab
       // offset until the pointer can move a value in the drag direction.
       if (std::abs(press_x - thumb_x) <= thumb_radius &&
@@ -368,14 +378,16 @@ bool SliderState::handle(const gpui::Event& e, Rect box, bool rtl) {
     notify(first, second);
   return true;
 }
-void SliderState::paint(gpui::Scene& scene, Id id, Rect box, const ThemeTokens& t, std::string label) const {
+void SliderState::paint(gpui::Scene& scene, Id id, Rect box, const ThemeTokens& t, std::string label, bool rtl) const {
   auto x = [&](double n) {
-    return box.x + float(mapping.fraction(n)) * box.w;
+    return thumb_center(mapping, n, box, rtl);
   };
   auto track = Rect{box.x, box.y + box.h / 2 - 2, box.w, 4};
   scene.add({id, track, "", Role::group, t.muted});
-  auto left = second ? x(first) : box.x;
-  scene.add({id + 1, {left, track.y, x(second.value_or(first)) - left, 4}, "", Role::label, t.accent});
+  // A single value fills the track from its starting edge.
+  const auto from = second ? x(first) : rtl ? box.right() : box.x;
+  const auto to = x(second.value_or(first));
+  scene.add({id + 1, {std::min(from, to), track.y, std::abs(to - from), 4}, "", Role::label, t.accent});
   for (unsigned i = 0; i < (second ? 2u : 1u); ++i) {
     auto v = i ? *second : first;
     auto thumb = mapping.present(
@@ -387,10 +399,7 @@ void SliderState::paint(gpui::Scene& scene, Id id, Rect box, const ThemeTokens& 
   }
 }
 bool Switch::handle(const gpui::Event& e) {
-  if (value.disabled || e.repeat || (e.kind != Kind::activate && e.kind != Kind::up))
-    return false;
-  value.activate();
-  return true;
+  return value.handle(e);
 }
 void Switch::paint(gpui::Scene& scene, Id id, Rect box, std::string label, const ThemeTokens& t, Time dt) {
   auto on = value.state == Check::on;
@@ -409,10 +418,10 @@ void Switch::paint(gpui::Scene& scene, Id id, Rect box, std::string label, const
   scene.add(thumb);
 }
 void Select::reset(std::vector<Option> next) {
-  options.reset(next);
-  items = std::move(next);
+  options.reset(std::move(next));
   if (!options.cursor())
     showing = false;
+  reveal = showing;
 }
 bool Select::open() {
   showing = options.cursor() != 0;
@@ -420,21 +429,30 @@ bool Select::open() {
   return showing;
 }
 std::optional<Id> Select::value() const {
-  for (auto& item : items)
+  for (const auto& item : options.items())
     if (options.selected(item.id))
       return item.id;
   return {};
 }
 bool Select::handle(const gpui::Event& e) {
+  // Legacy callers encode a choice in the narrow event code. Never guess
+  // which item they meant if truncating a wider ID would alias that code.
+  if (showing && is_direct_activation(e) && std::ranges::any_of(options.items(), [&](const Option& item) {
+        return item.id != e.code && static_cast<unsigned>(item.id) == e.code;
+      }))
+    return false;
+  return handle(e, e.code);
+}
+bool Select::handle(const gpui::Event& e, Id target) {
   // GPUI activates the focused trigger when Enter or Space is released. That
   // event carries the key code instead of an option ID.
-  const bool key_release = e.click && (e.code == key_code::enter || e.code == key_code::space);
-  if (showing && !key_release && (e.kind == Kind::up || e.kind == Kind::activate)) {
-    const auto item = std::ranges::find(items, Id{e.code}, &Option::id);
+  if (showing && is_direct_activation(e)) {
+    const auto& items = options.items();
+    const auto item = std::ranges::find(items, target, &Option::id);
     if (item != items.end() && !item->disabled) {
       // Close first. The change callback may reopen or replace the options.
       showing = false;
-      return options.handle({Kind::activate}, item->id);
+      return options.handle(e, item->id);
     }
   }
   if (e.kind == Kind::wheel && showing) {
@@ -442,7 +460,7 @@ bool Select::handle(const gpui::Event& e) {
     return true;
   }
   // Holding Enter must not accept an option right after opening the list.
-  if (e.kind != Kind::key_down || (e.code == key_code::enter && e.repeat))
+  if (!is_binding_key(e) || (e.code == key_code::enter && (!e.keyboard_click() || e.repeat)))
     return false;
   if (!showing)
     return (e.code == key_code::enter || e.code == key_code::down) && open();
@@ -463,6 +481,7 @@ bool Select::handle(const gpui::Event& e) {
   return false;
 }
 void Select::paint(gpui::Scene& scene, Id id, Rect trigger, Rect viewport, const ThemeTokens& t) {
+  const auto& items = options.items();
   std::string label = "Select";
   auto selected = value();
   for (auto& item : items)
@@ -506,7 +525,7 @@ gpui::Scene NativeMenuPopup::fallback(Rect box, float height, const ThemeTokens&
   // with its commands indented below it.
   auto add = [&](auto& self, const std::vector<gpui::MenuItem>& items, float inset, bool enabled) -> void {
     for (const auto& item : items) {
-      if (item.title.empty() && item.children.empty()) {
+      if (NativeMenu::is_separator(item)) {
         Element line{0, {box.x + inset, box.y + height / 2, std::max(0.f, box.w - inset), 1}, "", Role::label, t.muted};
         line.radius = 0;
         line.hitTest = line.tabStop = false;

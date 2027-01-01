@@ -1,3 +1,4 @@
+#include <gpui_kit/events.h>
 #include <gpui_kit/scroll.h>
 
 #include <bit>
@@ -22,6 +23,11 @@ void dimension(double x) {
 }
 bool valid(Row row) {
   return row.key && row.height > 0 && std::isfinite(row.height);
+}
+// Update the hidden part of the first visible row when its height changes. If
+// the row no longer reaches the view, keep the rows below it in place.
+double hidden_part(double hidden, double before, double after) {
+  return hidden < after ? hidden : std::max(0., after - (before - hidden));
 }
 }  // namespace
 float Scrollbar::opacity(std::chrono::milliseconds dt, bool hovered, bool reduced) {
@@ -102,6 +108,12 @@ void MessageScroller::restore(double y) {
     if (auto target = find(*search))
       y = prefix(*target);
   position = tail ? limit() : std::clamp(y, 0., limit());
+  // The end can reach the view when rows shrink or the view grows. Follow it
+  // again, unless a jump still holds its target.
+  if (!tail && !search && position >= limit()) {
+    tail = true;
+    unseen.clear();
+  }
 }
 void MessageScroller::resize(double h) {
   dimension(h);
@@ -111,10 +123,11 @@ void MessageScroller::resize(double h) {
 void MessageScroller::seek(double y) {
   if (!std::isfinite(y))
     throw std::invalid_argument("offset");
-  tail = y >= limit();
+  // Scrolling up cannot leave the end while every row fits in the view.
+  tail = std::max(y, 0.) >= limit();
   search.reset();
   if (tail)
-    unseen = 0;
+    unseen.clear();
   restore(y);
 }
 bool MessageScroller::jump(gpui::Id key) {
@@ -161,6 +174,12 @@ void MessageScroller::forget(size_t start, size_t inserted) {
 }
 bool MessageScroller::append_rows(std::span<const Row> batch, std::unordered_map<gpui::Id, size_t>& added) {
   const auto start = size(), count = start + batch.size();
+  decltype(unseen) incoming;
+  if (!tail) {
+    for (const auto& row : batch)
+      incoming.insert(row.key);
+    unseen.reserve(unseen.size() + incoming.size());
+  }
   // Reserve all storage first so that publication cannot fail.
   if (rows.capacity() < count)
     rows.reserve(std::max(count, 2 * start));
@@ -185,8 +204,8 @@ bool MessageScroller::append_rows(std::span<const Row> batch, std::unordered_map
   }
   rows.insert(rows.end(), batch.begin(), batch.end());
   index.merge(added);
-  if (!tail)
-    unseen += batch.size();
+  if (!incoming.empty())
+    unseen.merge(incoming);
   forget(start, batch.size());
   ++epoch;
   restore(position);
@@ -197,6 +216,16 @@ bool MessageScroller::splice(size_t start, size_t remove, std::span<const Row> i
     return false;
   if (!remove && insert.empty())
     return true;
+  // Replacing rows in place only changes their heights and measurement state.
+  // The existing transaction validates all heights and rolls back overflow.
+  if (remove == insert.size() &&
+      std::ranges::equal(insert, std::span(rows).subspan(start, remove), {}, &Row::key, &Row::key)) {
+    if (!remeasure(epoch, insert))
+      return false;
+    forget(start, remove);
+    ++epoch;
+    return true;
+  }
   // The rows before the splice move when it is closer to the beginning.
   const auto head = start, rest = size() - start - remove;
   const bool shift_head = head < rest;
@@ -246,21 +275,34 @@ bool MessageScroller::splice(size_t start, size_t remove, std::span<const Row> i
         --i;
     }
     if (auto found = locate(i)) {
-      desired = i == anchor ? position - prefix(i) : 0;
+      desired = i == anchor ? hidden_part(position - prefix(i), rows[i].height, tree[base + *found]) : 0;
       for (auto n = base + *found; n > 1; n /= 2)
         if (n % 2)
           desired += tree[n - 1];
     } else
       desired = 0;
   }
-  if (search) {
-    auto target = find(*search);
-    if (!target || !locate(*target))
-      search.reset();
+  // Preserve each retained key's status, even when a reload changes order.
+  // New replacements inherit the region's status. At a pure insertion
+  // boundary the preceding row determines which region receives new rows.
+  decltype(unseen) incoming;
+  bool unread_region = remove ? unseen.contains(rows[start].key) : start && unseen.contains(rows[start - 1].key);
+  for (const auto& row : insert) {
+    if (index.contains(row.key))
+      unread_region = unseen.contains(row.key);
+    else if (unread_region)
+      incoming.insert(row.key);
   }
   index.reserve(next.size());
+  if (!incoming.empty())
+    unseen.reserve(unseen.size() + incoming.size());
   // Allocations are complete. Publish the new rows, index and heights.
   for (size_t i = start; i < start + remove; ++i) {
+    if (!added.contains(rows[i].key)) {
+      unseen.erase(rows[i].key);
+      if (search == rows[i].key)
+        search.reset();
+    }
     measured.erase(rows[i].key);
     index.erase(rows[i].key);
   }
@@ -268,6 +310,7 @@ bool MessageScroller::splice(size_t start, size_t remove, std::span<const Row> i
   rows.swap(next);
   sums.swap(tree);
   origin = next_origin;
+  unseen.merge(incoming);
   if (remove != insert.size()) {
     const auto from = shift_head ? size_t{} : start + insert.size();
     const auto to = shift_head ? start : size();
@@ -309,6 +352,8 @@ bool MessageScroller::remeasure(uint64_t generation, std::span<const Row> batch)
       update(entry.first, rows[entry.first].height);
     return false;
   }
+  if (const auto changed = updates.find(anchor); changed != updates.end())
+    within = hidden_part(within, rows[anchor].height, changed->second);
   for (auto [i, h] : updates)
     rows[i].height = h;
   restore(prefix(anchor) + within);
@@ -322,6 +367,10 @@ bool MessageScroller::reconcile(gpui::Id old, gpui::Id key) {
   entry.key() = key;
   index.insert(std::move(entry));
   rows[i].key = key;
+  if (auto unread_key = unseen.extract(old); !unread_key.empty()) {
+    unread_key.value() = key;
+    unseen.insert(std::move(unread_key));
+  }
   measured.erase(old);
   scan = std::min(scan, i);
   if (search == old)
@@ -418,7 +467,7 @@ bool MessageScroller::handle(const gpui::Event& e, gpui::Id target, const Messag
     bar.cancel();
     return false;
   }
-  if (jump_button && target == slots.jump_id && (e.kind == Kind::up || e.kind == Kind::activate)) {
+  if (jump_button && target == slots.jump_id && is_activation(e)) {
     end();
     return true;
   }
@@ -435,10 +484,13 @@ bool MessageScroller::handle(const gpui::Event& e, gpui::Id target, const Messag
   if (e.kind == Kind::down) {
     bar.press(e.y - track->y, track->h);
   } else {
-    bar.drag(e.y - track->y, track->h);
+    // A new message can resize the thumb while the pointer is stationary.
+    if (e.y != last_thumb_y)
+      bar.drag(e.y - track->y, track->h);
     if (e.kind == Kind::up)
       bar.cancel();
   }
+  last_thumb_y = e.y;
   // The synchronized offset can differ from the position by a rounding error.
   if (bar.offset() != before)
     seek(bar.offset());

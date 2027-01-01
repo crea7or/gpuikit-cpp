@@ -235,6 +235,8 @@ struct Gallery final : View {
   std::optional<Id> restore_focus;
   Id draft_focus = 0;
   Id credential_focus = 0;
+  Id editor_capture = 0;
+  Rect login_box{}, password_box{};
   void changed(WindowChange change) override {
     if (change == WindowChange::appearance) {
       auto tokens = *theme.snapshot();
@@ -243,6 +245,7 @@ struct Gallery final : View {
       theme.set(tokens);
     }
     if (change == WindowChange::deactivated) {
+      editor_capture = 0;
       draft_focus = 0;
       channel.dragging = thread.dragging = false;
       channel.draft.focus(false);
@@ -270,9 +273,8 @@ struct Gallery final : View {
           auto p = destination(x, y);
           if (!p)
             return false;
-          auto byte = p->draft.model().hit(
-              std::max(0.f, x - p->composer.x - gallery_ui::padding),
-              std::max(0.f, y - p->composer.y - gallery_ui::vertical_padding + p->draft.scroll_offset()));
+          const auto inner = kit::Input::editor_content(p->composer);
+          auto byte = p->draft.hit_test(x - inner.x, y - inner.y);
           p->draft.select({byte, byte});
           p->draft.commit(std::move(text));
           redraw();
@@ -400,14 +402,15 @@ struct Gallery final : View {
     overlays.deactivate();
   }
   bool intercept_key(const Event& e) override {
-    if (e.preference == InputPreference::characters)
+    if (!kit::is_binding_key(e))
       return false;
     if (!overlays.top()) {
       auto& p = current_focus >= gallery_ui::thread_base ? thread : channel;
       const bool editing = current_focus == 1000001 || current_focus == 2000001;
       if (editing && p.suggest() && !p.draft.model().composition()) {
-        if (e.code == gallery_ui::enter) {
-          p.draft.commit("Mira ");
+        if (e.keyboard_click() && e.code == gallery_ui::enter) {
+          if (!e.repeat)
+            p.draft.commit("Mira ");
           redraw();
           return true;
         }
@@ -424,7 +427,7 @@ struct Gallery final : View {
           desktop.clipboard(ClipboardData{std::move(text)});
         return true;
       }
-      if (editing && e.control && !e.alt && desktop.valid() && !p.draft.model().composition()) {
+      if (editing && e.control && desktop.valid() && !p.draft.model().composition()) {
         if (e.code == 'C' || e.code == 'X') {
           auto value = p.draft.model().selected_text();
           if (!value.empty()) {
@@ -481,9 +484,10 @@ struct Gallery final : View {
       overlays.escape();
     else if (e.code == gallery_ui::tab)
       overlays.tab(e.shift);
-    else if (e.code == gallery_ui::enter || e.code == gallery_ui::space)
-      event({Kind::activate}, overlays.focus());
-    else if (overlays.top() == gallery_ui::verification && otp.navigate(e.code)) {
+    else if (e.keyboard_click()) {
+      if (!e.repeat)
+        event({Kind::activate}, overlays.focus());
+    } else if (overlays.top() == gallery_ui::verification && otp.navigate(e.code)) {
       redraw();
       return true;
     } else if (overlays.top() == gallery_ui::verification &&
@@ -506,6 +510,8 @@ struct Gallery final : View {
     current_focus = focus;
     const auto active = overlays.top() ? Id{} : focus;
     const auto credential = overlays.top() == gallery_ui::sign_in ? overlays.focus() : 0;
+    if (editor_capture != credential && editor_capture != active)
+      editor_capture = 0;
     if (credential_focus != credential) {
       login.focus(credential == gallery_ui::login);
       password.focus(credential == gallery_ui::password);
@@ -698,6 +704,7 @@ struct Gallery final : View {
                          y + (key == gallery_ui::login ? gallery_ui::login_top : gallery_ui::password_top),
                          width - gallery_ui::field_inset,
                          gallery_ui::field_height};
+          (key == gallery_ui::login ? login_box : password_box) = item.bounds;
           item.accessibleName = key == gallery_ui::login ? "Login" : "Password";
           item.foreground = t->foreground;
           item.color = t->background;
@@ -726,15 +733,35 @@ struct Gallery final : View {
     }
     return scene;
   }
+  bool editor_pointer(const Event& e, Id id, kit::Input& field, Rect box) {
+    if (e.kind == Kind::down)
+      editor_capture = id;
+    else if (e.kind == Kind::up || e.kind == Kind::cancel)
+      editor_capture = 0;
+    else if (e.kind != Kind::move)
+      return false;
+    const auto inner = kit::Input::editor_content(box);
+    field.pointer(e.kind, e.x - inner.x, e.y - inner.y, e.shift);
+    return true;
+  }
   void event(const Event& e, Id id) override {
+    if (editor_capture && (e.kind == Kind::move || e.kind == Kind::up || e.kind == Kind::cancel))
+      id = editor_capture;
     if (overlays.top()) {
-      if (overlays.top() == gallery_ui::sign_in && (id == gallery_ui::login || id == gallery_ui::password)) {
-        overlays.focus(id, false);
-        if (e.kind == Kind::input || e.kind == Kind::backspace || e.kind == Kind::replace_text)
-          (id == gallery_ui::login ? login : password).handle(e);
-        return;
+      if (overlays.top() == gallery_ui::sign_in) {
+        if (id == gallery_ui::login || id == gallery_ui::password) {
+          auto& field = id == gallery_ui::login ? login : password;
+          if (e.kind == Kind::down)
+            overlays.focus(id, false);
+          if (!editor_pointer(e, id, field, id == gallery_ui::login ? login_box : password_box)) {
+            overlays.focus(id, e.kind == Kind::activate);
+            if (e.kind == Kind::input || e.kind == Kind::backspace || e.kind == Kind::replace_text)
+              field.handle(e);
+          }
+          return;
+        }
       }
-      if (e.kind != Kind::up && e.kind != Kind::activate)
+      if (!kit::is_direct_activation(e))
         return;
       if (id == gallery_ui::close_button || id == gallery_ui::backdrop) {
         overlays.escape();
@@ -743,18 +770,18 @@ struct Gallery final : View {
       if (!overlays.focus(id, e.kind == Kind::activate))
         return;
       if (id == gallery_ui::theme_button) {
-        dark.activate();
+        dark.handle(e);
         theme.set(dark.state == kit::Check::on ? kit::ThemeMode::dark : kit::ThemeMode::light);
       }
       if (id == gallery_ui::motion_button)
-        motion.activate();
+        motion.handle(e);
       auto tokens = *theme.snapshot();
       tokens.reduced_motion = motion.state == kit::Check::on;
       theme.set(tokens);
       return;
     }
     auto& p = id == 2 || id >= gallery_ui::thread_base ? thread : channel;
-    const bool draft = id == 1000001 || id == 2000001;
+    const bool draft = id == gallery_ui::channel_input || id == gallery_ui::thread_input;
     if (e.kind == Kind::wheel) {
       const double delta = -e.y * 100.;
       p.list.wheel(draft ? p.draft.wheel(delta) : delta);
@@ -786,6 +813,7 @@ struct Gallery final : View {
       return;
     }
     if (e.kind == Kind::cancel) {
+      editor_capture = 0;
       channel.draft.pointer(Kind::cancel, 0, 0);
       thread.draft.pointer(Kind::cancel, 0, 0);
       channel.dragging = thread.dragging = false;
@@ -795,18 +823,13 @@ struct Gallery final : View {
         ((e.kind == Kind::move || e.kind == Kind::up) && p.dragging))
       p.pointer(e);
     if (draft) {
-      if (e.kind == Kind::down || e.kind == Kind::move || e.kind == Kind::up) {
-        p.draft.pointer(e.kind,
-                        e.x - p.composer.x - gallery_ui::padding,
-                        e.y - p.composer.y - gallery_ui::vertical_padding,
-                        e.shift);
+      if (editor_pointer(e, id, p.draft, p.composer))
         return;
-      }
       p.completion_dismissed = false;
       p.draft.handle(e);
       return;
     }
-    if (e.kind != Kind::activate && e.kind != Kind::up)
+    if (!kit::is_activation(e))
       return;
     if (local == 2 && id > 2)
       p.send();

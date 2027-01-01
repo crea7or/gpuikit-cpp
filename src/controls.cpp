@@ -20,6 +20,11 @@ constexpr auto prefix_mask = 0xc0;
 constexpr auto otp_layer = 5;
 constexpr auto wide_zero = 0x90;
 constexpr auto wide_nine = 0x99;
+size_t cell_count(std::string_view text) {
+  return static_cast<size_t>(std::ranges::count_if(text, [](char c) {
+    return (c & prefix_mask) != continuation;
+  }));
+}
 constexpr auto slider_intervals = 100;
 constexpr auto disabled_opacity = .5f;
 constexpr auto center_fraction = .5f;
@@ -55,7 +60,16 @@ Services& init(gpui::App& app) {
 void Theme::set(ThemeMode mode) {
   constexpr ThemeTokens dark{0x101820, 0x203040, 0xf4f8ff, 0x51d9ba, 0x94a9bf, 0xff7880, 0x225e65};
   constexpr ThemeTokens light{0xf0f4f8, 0xffffff, 0x172434, 0x036b60, 0x506273, 0xc02634, 0xbcefe7};
-  set(mode == ThemeMode::dark ? dark : light);
+  auto tokens = mode == ThemeMode::dark ? dark : light;
+  // A mode only chooses colors. Keep the user's motion preference and metrics.
+  if (current) {
+    tokens.radius = current->radius;
+    tokens.spacing = current->spacing;
+    tokens.font_size = current->font_size;
+    tokens.reduced_motion = current->reduced_motion;
+    tokens.shadow = current->shadow;
+  }
+  set(tokens);
 }
 ResolvedPosition position(Rect a, Rect v, float w, float h, Placement side, Align align, bool rtl, float gap) {
   w = std::clamp(w, 0.f, std::max(0.f, v.w));
@@ -138,8 +152,8 @@ bool Button::handle(const gpui::Event& e, bool inside) {
   if (e.kind == Kind::down)
     pressed = inside;
   if (e.kind == Kind::up)
-    return std::exchange(pressed, false) && inside;
-  return e.kind == Kind::activate && !e.repeat;
+    return std::exchange(pressed, false) && inside && is_activation(e);
+  return is_activation(e);
 }
 gpui::Element Button::present(Rect box, const ThemeTokens& t, bool focus_visible) const {
   gpui::Element e{id, box, label, gpui::Role::button, pressed ? t.accent : selected ? t.selection : t.surface};
@@ -163,7 +177,7 @@ gpui::Element Button::present(Rect box, const ThemeTokens& t, bool focus_visible
 bool Checkbox::handle(const gpui::Event& event) {
   // GPUI follows a Space or Enter press with an activation. React only to the
   // latter, or a single press would toggle twice.
-  if (disabled || event.repeat || !(event.kind == gpui::Kind::activate || event.kind == gpui::Kind::up))
+  if (disabled || !is_activation(event))
     return false;
   activate();
   return true;
@@ -240,9 +254,9 @@ Id Choices::active_panel() const {
   return 0;
 }
 bool Choices::handle(const gpui::Event& e, Id id, bool rtl) {
-  if (e.kind == gpui::Kind::key_down && e.code >= key_code::left && e.code <= key_code::down)
+  if (is_binding_key(e) && e.code >= key_code::left && e.code <= key_code::down)
     return move(e.code >= key_code::right, rtl && (e.code == key_code::left || e.code == key_code::right));
-  if (e.repeat || !(e.kind == gpui::Kind::activate || e.kind == gpui::Kind::up))
+  if (!is_activation(e))
     return false;
   auto item = std::ranges::find(options, id, &Option::id);
   if (item == options.end() || item->disabled)
@@ -305,7 +319,13 @@ double Slider::fraction(double v) const {
     auto result = normalize(v);
     return std::isfinite(result) ? std::clamp(result, 0., 1.) : 0.;
   }
-  return logarithmic ? std::log(v / low) / std::log(high / low) : (v - low) / (high - low);
+  if (!logarithmic)
+    return (v - low) / (high - low);
+  // Subtract logs when the ratio would overflow. For nearby endpoints
+  // log1p preserves differences that would disappear in the subtraction.
+  if (high - low < low)
+    return std::log1p((v - low) / low) / std::log1p((high - low) / low);
+  return (std::log(v) - std::log(low)) / (std::log(high) - std::log(low));
 }
 double Slider::value(double f) const {
   if (!std::isfinite(f))
@@ -313,17 +333,25 @@ double Slider::value(double f) const {
   f = std::clamp(f, 0., 1.);
   if (!denormalize && f == 1)
     return high;
-  double v = denormalize ? denormalize(f) : logarithmic ? low * std::pow(high / low, f) : std::lerp(low, high, f);
+  if (!denormalize && f == 0)
+    return low;
+  double v = denormalize ? denormalize(f) : std::lerp(low, high, f);
+  if (!denormalize && logarithmic)
+    v = high - low < low ? low + low * std::expm1(f * std::log1p((high - low) / low))
+                         : std::exp(std::lerp(std::log(low), std::log(high), f));
   v = std::isfinite(v) ? std::clamp(v, low, high) : low;
   return step != 0 ? std::clamp(low + std::round((v - low) / step) * step, low, high) : v;
 }
 std::pair<double, double> Slider::range(double a, double b) const {
   return {value(fraction(std::min(a, b))), value(fraction(std::max(a, b)))};
 }
+gpui::AccessibleRange Slider::accessible_range(double v) const {
+  return {value(fraction(v)), low, high, step != 0 ? step : (high - low) / slider_intervals};
+}
 gpui::Element Slider::present(Id id, Rect box, double v) const {
   gpui::Element e{id, box, {}, gpui::Role::slider};
   e.automationId = "slider-" + std::to_string(id);
-  e.range = gpui::AccessibleRange{value(fraction(v)), low, high, step != 0 ? step : (high - low) / slider_intervals};
+  e.range = accessible_range(v);
   return e;
 }
 bool OtpInput::navigate(unsigned key) {
@@ -382,18 +410,20 @@ OtpInput::Event OtpInput::edit(std::string_view s) {
       return Event::ignored;
     set(std::move(next));
   } else {
-    if (code.size() > length - next.size())
+    if (cell_count(code) > length - next.size())
       return Event::ignored;
     code.insert(caret, next);
     caret += next.size();
   }
-  return code.size() == length ? Event::complete : Event::change;
+  return cell_count(code) == length ? Event::complete : Event::change;
 }
 void OtpInput::paint(gpui::Scene& scene, Id id, Rect box, const ThemeTokens& t, bool focused) const {
+  // The caret is a byte offset. A full code keeps its last cell current.
+  const auto current = std::min(cell_count(std::string_view(code).substr(0, caret)), length - 1);
   gpui::Element group{id, box, "", gpui::Role::group, t.surface};
   group.accessibleName = "Verification code";
   group.automationId = "otp-" + std::to_string(id);
-  group.activeDescendant = id + 1 + std::min(caret, length - 1);
+  group.activeDescendant = id + 1 + current;
   scene.defer(std::move(group), otp_layer);
   auto stride = box.w / static_cast<float>(length);
   size_t byte = 0;
@@ -414,7 +444,7 @@ void OtpInput::paint(gpui::Scene& scene, Id id, Rect box, const ThemeTokens& t, 
     e.setPosition = int(i + 1);
     e.setSize = int(length);
     e.accessibleName = "Digit " + std::to_string(i + 1);
-    e.borderWidth = focused && first == caret && i == std::min(caret, length - 1) ? focus_width : 1.f;
+    e.borderWidth = focused && i == current ? focus_width : 1.f;
     e.borderColor = e.borderWidth > 1 ? t.accent : t.border;
     e.textAtOrigin = true;
     e.align = gpui::TextAlign::center;
@@ -552,18 +582,29 @@ bool has_command(const gpui::MenuItem& item, unsigned id) {
   if (!item.enabled)
     return false;
   if (item.children.empty())
-    return id != 0 && !item.title.empty() && item.id == id;
+    return item.id == id;
   return std::ranges::any_of(item.children, [id](const auto& child) {
     return has_command(child, id);
   });
 }
 }  // namespace
 void NativeMenu::add(gpui::MenuItem item, std::weak_ptr<void> owner, std::function<void()> action) {
+  if (!action)
+    return add(std::move(item), std::move(owner), std::function<void(unsigned)>{});
   add(std::move(item), std::move(owner), [action = std::move(action)](unsigned) {
     action();
   });
 }
 void NativeMenu::add(gpui::MenuItem item, std::weak_ptr<void> owner, std::function<void(unsigned)> action) {
+  // Both presenters and invoke use the same eligibility, including submenus.
+  auto prepare = [](auto& self, gpui::MenuItem& node) -> void {
+    if (node.children.empty())
+      node.enabled = node.enabled && node.id != 0 && !is_separator(node);
+    for (auto& child : node.children)
+      self(self, child);
+  };
+  prepare(prepare, item);
+  item.enabled = item.enabled && static_cast<bool>(action);
   commands.push_back({std::move(item), std::move(owner), std::move(action)});
 }
 std::vector<gpui::MenuItem> NativeMenu::items() const {

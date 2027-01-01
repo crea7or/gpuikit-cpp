@@ -23,6 +23,66 @@ static int fail(int line) {
   std::cerr << "Gallery check failed at line " << line << '\n';
   return 1;
 }
+static bool check_editor_events(Gallery& view) {
+  gpui::Window window;
+  const auto draw = [&] {
+    window.commit(view.render(gallery_check::width, gallery_check::height, window.focus));
+  };
+  window.focus = gallery_ui::thread_input;
+  view.channel.draft.commit("drag to select");
+  draw();
+  const auto box = view.channel.composer;
+  const auto x = box.x + gallery_ui::padding, y = box.y + gallery_ui::vertical_padding + 1;
+  view.event({Kind::down, x, y}, gallery_ui::channel_input);
+  window.focus = gallery_ui::channel_input;
+  draw();
+  // A captured drag can leave the field before release.
+  view.event({Kind::move, x + gallery_check::wheel_pixels, y}, 0);
+  view.event({Kind::up, x + gallery_check::wheel_pixels, y}, 0);
+  if (view.channel.draft.model().selected_text().empty())
+    return false;
+  view.menu_selected(gallery_ui::sign_in);
+  for (const auto id : {gallery_ui::login, gallery_ui::password}) {
+    auto& field = id == gallery_ui::login ? view.login : view.password;
+    field.commit("test value");
+    draw();
+    const auto item = std::ranges::find(window.scene.nodes, id, &Element::id);
+    if (item == window.scene.nodes.end())
+      return false;
+    const auto left = item->bounds.x + gallery_ui::padding;
+    const auto top = item->bounds.y + gallery_ui::vertical_padding + 1;
+    view.event({Kind::down, left, top}, id);
+    draw();
+    view.event({Kind::up, left, top}, id);
+    if (field.model().selection().first != 0)
+      return false;
+    view.event({Kind::down, left, top}, id);
+    view.event({Kind::move, left + gallery_check::wheel_pixels, top}, 0);
+    view.event({Kind::up, left + gallery_check::wheel_pixels, top}, 0);
+    if (field.model().selected_text().empty())
+      return false;
+  }
+  view.overlays.escape();
+  draw();
+  view.menu_selected(gallery_ui::settings);
+  draw();
+  for (const auto code : {gallery_ui::enter, gallery_ui::space}) {
+    Event press{Kind::key_down};
+    press.code = code;
+    const auto before = view.theme.snapshot()->background;
+    view.intercept_key(press);
+    const auto after = view.theme.snapshot()->background;
+    press.repeat = true;
+    view.intercept_key(press);
+    Event release{Kind::activate};
+    release.code = code;
+    release.click = KeyboardClick{code == gallery_ui::enter ? KeyboardButton::enter : KeyboardButton::space, {}};
+    view.event(release, gallery_ui::theme_button);
+    if (before == after || view.theme.snapshot()->background != after)
+      return false;
+  }
+  return true;
+}
 int main(int argc, char** argv) try {
   const std::span arguments(argv, static_cast<size_t>(argc));
   App app;
@@ -134,6 +194,8 @@ int main(int argc, char** argv) try {
       return fail(__LINE__);
     if (!view->intercept_key({Kind::key_down, 0, 0, {}, Pointer::mouse, 0, 0, 'A', true}) ||
         view->thread.draft.model().selected_text() != view->thread.draft.model().text())
+      return fail(__LINE__);
+    if (!check_editor_events(*view))
       return fail(__LINE__);
     return view->channel.posts == std::vector<std::string>{"@Mira "} && view->thread.posts.empty() ? 0 : 1;
   }

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <numeric>
+#include <ranges>
 namespace gpui_kit {
 using namespace std::chrono_literals;
 namespace {
@@ -67,31 +68,143 @@ size_t VisualCarets::step(const gpui::TextLayout& shape, size_t byte, bool right
     --pos;
   return stops[order[pos]];
 }
+Input::Model::Step Input::Model::capture(gpui::TextRange range, size_t length, bool join) {
+  // Reserve before publication so an allocation failure preserves both stacks.
+  if (join) {
+    auto& changes = history.back().changes;
+    if (changes.size() == changes.capacity())
+      changes.reserve(changes.size() * 2);
+  } else if (cursor == history.capacity() && cursor < history_limit) {
+    history.reserve(std::min(history_limit, cursor * 2 + 1));
+  }
+  Step step{selection(), {}};
+  step.changes.push_back({range.first, length, text().substr(range.first, range.last - range.first)});
+  return step;
+}
+void Input::Model::record(Step step, bool join) {
+  if (join) {
+    history.back().changes.push_back(std::move(step.changes.front()));
+    return;
+  }
+  history.resize(cursor);
+  if (history.size() == history_limit)
+    history.erase(history.begin());
+  history.push_back(std::move(step));
+  cursor = history.size();
+}
+void Input::Model::change(std::string value, bool join, gpui::Kind kind) {
+  const bool erase = kind != gpui::Kind::input;
+  if (pending) {
+    if (erase) {
+      discard();
+      return;
+    }
+    const auto length = value.size();
+    commit(std::move(value));
+    pending->changes.front().count = length;
+    finish();
+    return;
+  }
+  auto range = selection();
+  if (erase) {
+    value.clear();
+    if (range.first == range.last) {
+      const bool forward = kind != gpui::Kind::backspace;
+      (forward ? range.last : range.first) = shaped().adjacent_stop(range.first, forward);
+      if (range.first == range.last)
+        return;
+    }
+  }
+  if (join && !erase) {
+    auto& previous = history.back().changes.back();
+    if (previous.at + previous.count == range.first) {
+      const auto length = value.size();
+      commit(std::move(value));
+      previous.count += length;
+      return;
+    }
+  }
+  auto step = capture(range, value.size(), join);
+  if (!batching || erase) {
+    // Reset host snapshots at explicit selection and deletion boundaries.
+    editable(std::nullopt);
+    batching = !erase;
+    if (batching)
+      begin_edit_group();
+  }
+  if (!erase)
+    commit(std::move(value));
+  else if (kind == gpui::Kind::backspace)
+    backspace();
+  else
+    delete_forward();
+  // Only insertion batches benefit from retaining the host snapshot.
+  // A replacement already owns the erased bytes in the inverse change.
+  if (range.first != range.last) {
+    editable(std::nullopt);
+    batching = false;
+  }
+  record(std::move(step), join);
+}
+void Input::Model::compose(std::optional<gpui::TextRange> units, std::string value, gpui::TextRange relative) {
+  const auto length = value.size();
+  if (!pending) {
+    auto step = capture(units ? from_utf16(*units) : selection(), length, false);
+    editable(std::nullopt);
+    batching = false;
+    replace_and_mark(units, std::move(value), relative);
+    pending = std::move(step);
+  } else {
+    replace_and_mark(units, std::move(value), relative);
+    pending->changes.front().count = length;
+  }
+  if (!composition())
+    finish();
+}
+void Input::Model::finish() {
+  unmark();
+  editable(std::nullopt);
+  record(std::move(*pending), false);
+  pending.reset();
+}
+bool Input::Model::replay(bool forward) {
+  if (forward ? !can_redo() : !can_undo())
+    return false;
+  if (pending) {
+    discard();
+    return true;
+  }
+  auto& step = history[forward ? cursor : cursor - 1];
+  auto updated = text();
+  Step inverse{selection(), {}};
+  inverse.changes.reserve(step.changes.size());
+  // Replay raw bytes in reverse. An insertion can join adjacent graphemes,
+  // so intermediate offsets need not be valid caret stops.
+  for (const auto& patch : std::views::reverse(step.changes)) {
+    inverse.changes.push_back({patch.at, patch.restore.size(), updated.substr(patch.at, patch.count)});
+    updated.replace(patch.at, patch.count, patch.restore);
+  }
+  reset(std::move(updated));
+  choose(step.selected);
+  step = std::move(inverse);
+  cursor = forward ? cursor + 1 : cursor - 1;
+  return true;
+}
 void Input::edit(const gpui::Event& e) {
   auto now = std::chrono::steady_clock::now();
   auto r = client.selection();
   const bool simple = r.first == r.last && !client.composition() && e.text.find_first_of("\r\n") == std::string::npos;
   const bool continuing = simple && group == e.kind && now - last < undo_interval;
-  if (!continuing) {
+  if (!continuing)
     interrupt();
-    if (simple)
-      client.begin_edit_group();
-  }
   const auto old = client.text().size();
-  if (e.kind == gpui::Kind::input) {
-    auto value = e.text;
-    if (!multiline)
-      std::erase_if(value, [](char c) {
-        return c == '\r' || c == '\n';
-      });
-    client.commit(std::move(value));
-  } else if (e.kind == gpui::Kind::backspace)
-    client.backspace();
-  else
-    client.delete_forward();
+  auto value = e.text;
+  filter_line_breaks(value);
+  client.change(std::move(value), continuing, e.kind);
   visual.clear();
   anchor.reset();
   desired.reset();
+  upstream = false;
   elapsed = {};
   if (client.text().size() != old && simple) {
     group = e.kind;
@@ -124,20 +237,20 @@ size_t Input::word_stop(size_t byte, bool forward) const {
 }
 void Input::move(unsigned key, bool extend, bool word) {
   auto range = client.selection();
-  auto& shape = client.shaped();
   auto fixed = anchor.value_or(range.first);
   size_t pos = fixed == range.first ? range.last : range.first;
-  auto caret = shape.caret(pos);
+  const auto caret = this->caret(pos);
+  upstream = false;
   bool forward = key == key_code::right;
   if (key == key_code::up || key == key_code::down) {
     if (!desired)
       desired = caret.x;
-    pos = shape.hit(*desired, std::max(0.f, caret.y + (key == key_code::up ? -above_center : below_center) * caret.h));
+    pos = hit(*desired, std::max(0.f, caret.y + (key == key_code::up ? -above_center : below_center) * caret.h));
   } else {
     desired.reset();
     if (key == key_code::end || key == key_code::home)
       pos = word ? (key == key_code::end ? client.text().size() : 0)
-                 : shape.hit(key == key_code::end ? row_width(pos) + 1 : 0, caret.y + caret.h / 2);
+                 : hit(key == key_code::end ? row_width(pos) + 1 : 0, caret.y + caret.h / 2);
     else if (!extend && range.first != range.last)
       pos = visual_step(range.first, forward, range.last);
     else
@@ -146,7 +259,7 @@ void Input::move(unsigned key, bool extend, bool word) {
   if (!extend)
     fixed = pos;
   anchor = fixed;
-  client.select({std::min(pos, fixed), std::max(pos, fixed)});
+  client.choose({std::min(pos, fixed), std::max(pos, fixed)});
   group.reset();
   elapsed = {};
   reveal();
@@ -155,11 +268,44 @@ size_t Input::head() const {
   const auto r = client.selection();
   return anchor == r.last ? r.first : r.last;
 }
+// A soft line break has two caret places for one offset. Return the place after
+// the upper line, or nothing when the offset does not begin a wrapped line.
+std::optional<gpui::Rect> Input::upper_caret(size_t byte) const {
+  const auto& text = client.text();
+  if (!wrap || !byte || text[byte - 1] == '\n' || text[byte - 1] == '\r')
+    return {};
+  const auto& shape = client.shaped();
+  const auto before = shape.adjacent_stop(byte, false);
+  auto place = shape.caret(before);
+  if (place.y >= shape.caret(byte).y)
+    return {};
+  const auto boxes = shape.selection(before, byte);
+  if (boxes.empty())
+    return {};
+  // The far edge of the last cluster is on its left in right-to-left text.
+  const auto left = boxes.back().x, right = boxes.back().right();
+  const auto edge = std::abs(place.x - right) < std::abs(place.x - left) ? left : right;
+  // Spaces before the break can extend past the field.
+  place.x = std::clamp(edge, 0.f, std::max(0.f, shaped_width - caret_width));
+  return place;
+}
+gpui::Rect Input::caret(size_t byte) const {
+  if (upstream)
+    if (const auto place = upper_caret(byte))
+      return *place;
+  return client.shaped().caret(byte);
+}
+// Find the caret for a point and stay on the line of that point.
+size_t Input::hit(float x, float y) {
+  const auto byte = client.shaped().hit(x, y);
+  upstream = y < client.shaped().caret(byte).y && upper_caret(byte).has_value();
+  return byte;
+}
 gpui::Rect Input::candidate() const {
-  auto caret = client.shaped().caret(head());
-  caret.x -= across;
-  caret.y -= scroll;
-  return caret;
+  auto place = caret(head());
+  place.x -= across;
+  place.y -= scroll;
+  return place;
 }
 // Keep the caret inside an unwrapped field. The row of the caret limits the
 // range, since the widest row of a document would need every row measured.
@@ -198,11 +344,20 @@ double Input::wheel(double delta) {
   return delta - (scroll - old);
 }
 void Input::focus(bool value) {
+  // Pointer-down may already have focused this field and started a drag.
+  if (value && focused)
+    return;
   focused = value;
   captured = false;
-  interrupt();
+  // Focus alone does not change the selection or its soft-break affinity.
+
+  group.reset();
+  desired.reset();
+  elapsed = {};
   if (!value && client.composition())
     cancel();
+  if (value)
+    reveal();
 }
 bool Input::blink(std::chrono::milliseconds step) {
   if (step < 0ms)
@@ -210,6 +365,13 @@ bool Input::blink(std::chrono::milliseconds step) {
   elapsed += std::min(step, blink_duration - elapsed);
   return focused &&
          (client.composition() || elapsed >= blink_duration || (elapsed.count() / blink_interval_ms) % 2 == 0);
+}
+gpui::Point Input::content_point(float x, float y) const {
+  return {x + across, std::max(0.f, y + scroll)};
+}
+size_t Input::hit_test(float x, float y) const {
+  const auto point = content_point(x, y);
+  return client.shaped().hit(point.x, point.y);
 }
 void Input::pointer(gpui::Kind kind, float x, float y, bool extend) {
   using gpui::Kind;
@@ -220,22 +382,23 @@ void Input::pointer(gpui::Kind kind, float x, float y, bool extend) {
   }
   if (kind == Kind::down) {
     if (client.composition()) {
-      client.unmark();
+      client.finish();
       spelling.clear();
     }
     captured = true;
     focused = true;
     group.reset();
     desired.reset();
-    if (!extend)
-      anchor = client.shaped().hit(x + across, y + scroll);
-    else if (!anchor)
-      anchor = client.selection().first;
   }
-  if (!captured || !anchor)
+  if (!captured)
     return;
-  auto pos = client.shaped().hit(x + across, std::max(0.f, y + scroll));
-  client.select({std::min(pos, *anchor), std::max(pos, *anchor)});
+  const auto point = content_point(x, y);
+  const auto pos = hit(point.x, point.y);
+  if (kind == Kind::down && !extend)
+    anchor = pos;
+  else if (!anchor)
+    anchor = client.selection().first;
+  client.choose({std::min(pos, *anchor), std::max(pos, *anchor)});
   if (kind == Kind::up)
     captured = false;
   elapsed = {};

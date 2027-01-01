@@ -19,9 +19,50 @@ class VisualCarets {
   size_t step(const gpui::TextLayout&, size_t, bool right, std::optional<size_t> collapse = {});
 };
 class Input {
+ public:
+  // GPUI batches edits for incremental shaping. Kit owns the undo boundaries.
+  class Model final : public gpui::TextClient {
+    friend class Input;
+    Model(gpui::TextSystem& engine, float w) : TextClient(engine, w) {}
+    struct Change {
+      size_t at, count;
+      std::string restore;
+    };
+    struct Step {
+      gpui::TextRange selected;
+      std::vector<Change> changes;
+    };
+    static constexpr size_t history_limit = 100;
+    std::vector<Step> history;
+    size_t cursor = 0;
+    std::optional<Step> pending;
+    bool batching = false;
+    void choose(gpui::TextRange range) {
+      select(range);
+      batching = false;
+    }
+    Step capture(gpui::TextRange range, size_t length, bool join);
+    void record(Step step, bool join);
+    void change(std::string value, bool join = false, gpui::Kind kind = gpui::Kind::input);
+    void compose(std::optional<gpui::TextRange>, std::string, gpui::TextRange);
+    void finish();
+    void discard() {
+      cancel();
+      pending.reset();
+    }
+    bool replay(bool forward);
+
+   public:
+    bool can_undo() const noexcept { return pending || cursor != 0; }
+    bool can_redo() const noexcept { return !pending && cursor < history.size(); }
+  };
+
+ private:
   VisualCarets visual;
   std::unique_ptr<gpui::TextSystem> paragraphs;
-  gpui::TextClient client;
+  Model client;
+  std::optional<gpui::Id> painted_id;
+  float painted_width = 0;
   bool multiline, masked, wrap;
   float shaped_width;
   std::optional<size_t> anchor;
@@ -30,21 +71,29 @@ class Input {
   float across = 0;
   // Enabled once a presenter has established the text viewport.
   bool pans = false;
+  // Show a caret at a soft line break after the end of the upper line.
+  bool upstream = false;
   bool captured = false, focused = false;
   std::chrono::milliseconds elapsed{};
   std::optional<gpui::Kind> group;
   std::chrono::steady_clock::time_point last{};
   void interrupt() {
-    client.end_edit_group();
     visual.clear();
     group.reset();
     anchor.reset();
     desired.reset();
+    upstream = false;
     elapsed = {};
   }
   void reveal();
   void pan();
+  void prepare_view(float width, float height, bool allow_pan);
+  void filter_line_breaks(std::string&, gpui::TextRange* relative = nullptr) const;
   size_t head() const;
+  gpui::Point content_point(float x, float y) const;
+  size_t hit(float x, float y);
+  std::optional<gpui::Rect> upper_caret(size_t byte) const;
+  gpui::Rect caret(size_t byte) const;
   void paint_contents(gpui::Scene&, gpui::Id, gpui::Rect, std::optional<unsigned>, gpui::Id);
   std::string display_text() const;
   void move(unsigned key, bool extend, bool word);
@@ -64,23 +113,19 @@ class Input {
   void viewport_size(float width, float height);
   void paint(gpui::Scene&, gpui::Id, gpui::Rect, bool accessibility = true);
   void paint_editor(gpui::Scene&, gpui::Element, gpui::Id first_child);
+  static gpui::Rect editor_content(gpui::Rect bounds);
+  // Local viewport coordinates, as for pointer(). Does not change selection.
+  size_t hit_test(float x, float y) const;
   double wheel(double delta);
   bool handle(const gpui::Event&);
   void select(gpui::TextRange bytes) {
-    client.select(bytes);
+    client.choose(bytes);
     interrupt();
     reveal();
   }
-  void mark(std::optional<gpui::TextRange> utf16, std::string s, gpui::TextRange relative) {
-    interrupt();
-    client.replace_and_mark(utf16, std::move(s), relative);
-    // An empty mark commits a deletion. Cancelling keeps the old ranges valid.
-    if (!client.composition())
-      spelling.clear();
-    reveal();
-  }
+  void mark(std::optional<gpui::TextRange> utf16, std::string s, gpui::TextRange relative);
   void cancel() {
-    client.cancel();
+    client.discard();
     interrupt();
     reveal();
   }
@@ -92,7 +137,7 @@ class Input {
   void paste(gpui::Clipboard&);
   bool undo() {
     interrupt();
-    bool ok = client.undo();
+    bool ok = client.replay(false);
     if (ok)
       spelling.clear();
     reveal();
@@ -100,7 +145,7 @@ class Input {
   }
   bool redo() {
     interrupt();
-    bool ok = client.redo();
+    bool ok = client.replay(true);
     if (ok)
       spelling.clear();
     reveal();
@@ -117,7 +162,7 @@ class Input {
   enum class Drop { cancel, copy, move };
   Drop drag(const std::function<Drop(std::string_view)>&);
   bool transfer(Input& destination, size_t byte, Drop);
-  const gpui::TextClient& model() const { return client; }
+  const Model& model() const { return client; }
   gpui::Element present(gpui::Id, float width, float height_cap);
 };
 #ifdef GPUI_HAS_WINDOWS
@@ -175,9 +220,48 @@ struct MarkdownExtensions {
   MarkdownParseContext context;
   std::vector<MarkdownPlugin> plugins;
 };
+// Source mappings are predominantly contiguous or repeated byte offsets.
+class SourceOffsets {
+  struct Run {
+    size_t first, value;
+    bool linear;
+  };
+  std::vector<Run> runs;
+  size_t length = 0;
+
+ public:
+  struct iterator {
+    using value_type = size_t;
+    using difference_type = std::ptrdiff_t;
+    using iterator_concept = std::forward_iterator_tag;
+    using iterator_category = std::input_iterator_tag;
+    const SourceOffsets* offsets{};
+    size_t index{};
+    size_t operator*() const { return (*offsets)[index]; }
+    iterator& operator++() {
+      ++index;
+      return *this;
+    }
+    iterator operator++(int) {
+      auto old = *this;
+      ++*this;
+      return old;
+    }
+    bool operator==(const iterator&) const = default;
+  };
+  iterator begin() const { return {this, 0}; }
+  iterator end() const { return {this, length}; }
+  size_t size() const { return length; }
+  bool empty() const { return length == 0; }
+  size_t storage_bytes() const { return runs.capacity() * sizeof(Run); }
+  size_t at(size_t index) const;
+  size_t operator[](size_t index) const { return at(index); }
+  void append(size_t count, size_t value, bool linear);
+  void pop_back();
+};
 struct Document {
   std::string source, display;
-  std::vector<size_t> source_bytes, source_ends;
+  SourceOffsets source_bytes, source_ends;
   std::vector<MarkdownNode> nodes;
   std::map<size_t, InlineElement> objects;
   std::map<size_t, gpui::TextRange> object_ranges;
@@ -212,7 +296,8 @@ struct Endpoint {
 class TextSelection {
   struct Entry {
     gpui::Id key;
-    std::function<std::shared_ptr<const Document>()> load;
+    using Loader = std::function<std::shared_ptr<const Document>()>;
+    std::shared_ptr<const Loader> load;
   };
   std::map<size_t, Entry> entries;
   std::map<gpui::Id, size_t> orders;

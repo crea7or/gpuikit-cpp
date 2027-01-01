@@ -1,5 +1,5 @@
 #pragma once
-#include <gpui/ui.h>
+#include <gpui_kit/events.h>
 
 #include <chrono>
 #include <set>
@@ -130,6 +130,7 @@ class Choices : public ChoiceEvents {
   void accept();
   void cancel();
   Id cursor() const { return active; }
+  const std::vector<Option>& items() const { return options; }
   bool selected(Id key) const { return chosen.contains(key); }
   gpui::Scene present(Rect, float stride, size_t first = 0, size_t count = static_cast<size_t>(-1)) const;
 };
@@ -147,6 +148,7 @@ class Slider {
          double increment = 0);
   double fraction(double value) const;
   double value(double fraction) const;
+  gpui::AccessibleRange accessible_range(double value) const;
   std::pair<double, double> range(double a, double b) const;
   gpui::Element present(Id, Rect, double) const;
 };
@@ -235,6 +237,7 @@ class NativeMenu {
  public:
   // An item with children is a submenu. Its action runs for the chosen
   // descendant. Accept an unsigned argument to receive the ID of that command.
+  static bool is_separator(const gpui::MenuItem& item) { return item.children.empty() && item.title.empty(); }
   void add(gpui::MenuItem, std::weak_ptr<void>, std::function<void()>);
   void add(gpui::MenuItem, std::weak_ptr<void>, std::function<void(unsigned)>);
   std::vector<gpui::MenuItem> items() const;
