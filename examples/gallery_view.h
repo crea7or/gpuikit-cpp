@@ -416,6 +416,13 @@ struct Gallery final : View {
     drops.reset();
     overlays.deactivate();
   }
+  void edit_otp(std::string_view value) {
+    if (otp.edit(value) == kit::OtpInput::Event::complete) {
+      overlays.escape();
+      notifications.push({1, "Code entered", kit::Time{gallery_ui::toast_ms}});
+      last = std::chrono::steady_clock::now();
+    }
+  }
   bool intercept_key(const Event& e) override {
     if (!kit::is_binding_key(e))
       return false;
@@ -487,11 +494,7 @@ struct Gallery final : View {
     }
     if (overlays.top() == gallery_ui::verification && e.control && e.code == 'V' && desktop.valid()) {
       auto value = desktop.clipboard(false).text;
-      if (otp.edit(value) == kit::OtpInput::Event::complete) {
-        overlays.escape();
-        notifications.push({1, "Code entered", kit::Time{gallery_ui::toast_ms}});
-        last = std::chrono::steady_clock::now();
-      }
+      edit_otp(value);
       redraw();
       return true;
     }
@@ -509,11 +512,7 @@ struct Gallery final : View {
                (e.code == gallery_ui::backspace || e.code == gallery_ui::del))
       otp.edit(e.code == gallery_ui::backspace ? "backspace" : "delete");
     else if (overlays.top() == gallery_ui::verification && e.code >= '0' && e.code <= '9') {
-      if (otp.edit(std::string(1, static_cast<char>(e.code))) == kit::OtpInput::Event::complete) {
-        overlays.escape();
-        notifications.push({1, "Code entered", kit::Time{gallery_ui::toast_ms}});
-        last = std::chrono::steady_clock::now();
-      }
+      edit_otp(std::string(1, static_cast<char>(e.code)));
     }
     redraw();
     return true;

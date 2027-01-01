@@ -1,3 +1,4 @@
+#include "counting_text_system.h"
 #include <gpui_kit/kit.h>
 #include "require.h"
 
@@ -555,15 +556,7 @@ void editing() {
     if (value == "A\r\nB")
       REQUIRE(line->stops() == std::vector<size_t>{0, 1, 3, 4});
   }
-  struct Counting final : gpui::TextSystem {
-    std::reference_wrapper<gpui::TextSystem> native;
-    size_t calls = 0;
-    explicit Counting(gpui::TextSystem& base) : native(base) {}
-    std::unique_ptr<gpui::TextLayout> shape(const std::string& t, float w, bool wrap, float size, bool rtl) override {
-      ++calls;
-      return native.get().shape(t, w, wrap, size, rtl);
-    }
-  } counter(*system);
+  kit_test::CountingTextSystem counter(*system);
   Input large(counter, control_case::editor_width, true);
   std::string lines;
   for (int i = 0; i < control_case::line_count; ++i)

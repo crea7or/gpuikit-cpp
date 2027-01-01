@@ -7,6 +7,21 @@
 #include <ole2.h>
 #include <windows.h>
 namespace gpui_kit::detail {
+class OleApartment final {
+  HRESULT result = OleInitialize(nullptr);
+
+ public:
+  OleApartment() noexcept = default;
+  OleApartment(const OleApartment&) = delete;
+  OleApartment& operator=(const OleApartment&) = delete;
+  OleApartment(OleApartment&&) = delete;
+  OleApartment& operator=(OleApartment&&) = delete;
+  [[nodiscard]] bool initialized() const noexcept { return SUCCEEDED(result); }
+  ~OleApartment() {
+    if (initialized())
+      OleUninitialize();
+  }
+};
 // STGMEDIUM is a tagged Win32 union. Only access the active HGLOBAL arm.
 inline HGLOBAL global_memory(const STGMEDIUM& medium) noexcept {
   if (medium.tymed != TYMED_HGLOBAL)

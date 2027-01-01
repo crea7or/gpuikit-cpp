@@ -1,5 +1,6 @@
 #include "branch_cases.h"
 #ifdef GPUI_HAS_WINDOWS
+#include <thread>
 #include "../src/windows_drag.h"
 
 // COM headers require the Windows types above.
@@ -85,6 +86,33 @@ HRESULT WINAPI transport(HWND w, IDataObject* data, IDropSource*, DWORD allowed,
   *effect = allowed;
   REQUIRE(t->Drop(data, MK_SHIFT, {}, effect) == S_OK && received == Drop::move);
   return DRAGDROP_S_DROP;
+}
+void apartment_balance() {
+  bool balanced = false;
+  std::jthread worker([&] {
+    {
+      gpui_kit::detail::OleApartment first;
+      gpui_kit::detail::OleApartment nested;
+      if (!first.initialized() || !nested.initialized())
+        return;
+    }
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+      return;
+    {
+      gpui_kit::detail::OleApartment incompatible;
+      if (incompatible.initialized()) {
+        CoUninitialize();
+        return;
+      }
+    }
+    const auto again = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    balanced = again == S_FALSE;
+    if (SUCCEEDED(again))
+      CoUninitialize();
+    CoUninitialize();
+  });
+  worker.join();
+  REQUIRE(balanced);
 }
 void registration() {
   auto accept = [](float, float) {
@@ -374,6 +402,7 @@ void flow(gpui::TextSystem& sys) {
 }
 }  // namespace
 void native() {
+  apartment_balance();
   registration();
   auto sys = gpui::windows_text();
   transfers(*sys);

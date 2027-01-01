@@ -13,18 +13,6 @@ constexpr auto standard_dpi = 96;
 
 namespace {
 using Microsoft::WRL::ComPtr;
-struct Apartment {
-  Apartment(const Apartment&) = delete;
-  Apartment& operator=(const Apartment&) = delete;
-  Apartment(Apartment&&) = delete;
-  Apartment& operator=(Apartment&&) = delete;
-
-  Apartment() {
-    if (FAILED(OleInitialize(nullptr)))
-      throw std::runtime_error("OLE requires a UI apartment");
-  }
-  ~Apartment() { OleUninitialize(); }
-};
 FORMATETC unicode_text() {
   return {CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
 }
@@ -165,9 +153,11 @@ struct TextDropTarget::Registration {
   Registration(Registration&&) = delete;
   Registration& operator=(Registration&&) = delete;
 
-  Apartment apartment;
+  detail::OleApartment apartment;
   ComPtr<Target> target;
   Registration(HWND window, Accept accept, Receive receive) {
+    if (!apartment.initialized())
+      throw std::runtime_error("OLE requires a UI apartment");
     if (!IsWindow(window) || !accept || !receive)
       throw std::invalid_argument("drop registration");
     target.Attach(std::make_unique<Target>(window, std::move(accept), std::move(receive)).release());

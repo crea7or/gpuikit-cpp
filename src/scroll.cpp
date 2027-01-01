@@ -1,3 +1,4 @@
+#include "height_tree.h"
 #include <gpui_kit/events.h>
 #include <gpui_kit/scroll.h>
 
@@ -86,22 +87,12 @@ void Scrollbar::drag(double at, double track) {
 double MessageScroller::prefix(size_t i) const {
   if (i == size())
     return sums[1];
-  double value = 0;
-  for (i += sums.size() / 2; i > 1; i /= 2)
-    if (i % 2)
-      value += sums[i - 1];
-  return value;
+  return detail::prefix_height(sums, i);
 }
 size_t MessageScroller::first(double y) const {
   if (y >= sums[1])
     return size();
-  size_t node = 1;
-  while (node < sums.size() / 2) {
-    node *= 2;
-    if (y >= sums[node])
-      y -= sums[node++];
-  }
-  return node - sums.size() / 2;
+  return detail::locate_height(sums, y);
 }
 void MessageScroller::restore(double y) {
   if (search)

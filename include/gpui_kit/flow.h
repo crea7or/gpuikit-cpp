@@ -95,6 +95,9 @@ class InlineFlow {
   void restyle(float width, TextViewStyle);
   void hold();
   void lay(LayoutSource, size_t index);
+  double normalize_anchor(LayoutSource);
+  template <class Visit>
+  void visit_visible(Visit visit) const;
   double fill(LayoutSource);
   void trim();
   bool near_view(size_t index) const;

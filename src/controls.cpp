@@ -28,6 +28,12 @@ size_t cell_count(std::string_view text) {
 constexpr auto slider_intervals = 100;
 constexpr auto disabled_opacity = .5f;
 constexpr auto center_fraction = .5f;
+float constrained_extent(float size, float available) {
+  return std::clamp(size, 0.f, std::max(0.f, available));
+}
+float constrained_origin(float origin, float boundary, float available, float size) {
+  return boundary + constrained_extent(origin - boundary, available - size);
+}
 }  // namespace
 
 #ifndef GPUI_HAS_WINDOWS
@@ -40,10 +46,10 @@ Rect corner_position(float x, float y, float width, float height, Rect boundary,
     x -= width;
   if (corner == Corner::bottom_right || corner == Corner::bottom_left)
     y -= height;
-  width = std::clamp(width, 0.f, std::max(0.f, boundary.w));
-  height = std::clamp(height, 0.f, std::max(0.f, boundary.h));
-  return {boundary.x + std::clamp(x - boundary.x, 0.f, std::max(0.f, boundary.w - width)),
-          boundary.y + std::clamp(y - boundary.y, 0.f, std::max(0.f, boundary.h - height)),
+  width = constrained_extent(width, boundary.w);
+  height = constrained_extent(height, boundary.h);
+  return {constrained_origin(x, boundary.x, boundary.w, width),
+          constrained_origin(y, boundary.y, boundary.h, height),
           width,
           height};
 }
@@ -72,8 +78,8 @@ void Theme::set(ThemeMode mode) {
   set(tokens);
 }
 ResolvedPosition position(Rect a, Rect v, float w, float h, Placement side, Align align, bool rtl, float gap) {
-  w = std::clamp(w, 0.f, std::max(0.f, v.w));
-  h = std::clamp(h, 0.f, std::max(0.f, v.h));
+  w = constrained_extent(w, v.w);
+  h = constrained_extent(h, v.h);
   bool vertical = side == Placement::top || side == Placement::bottom;
   bool before = side == Placement::top || side == Placement::left;
   float start = vertical ? a.y - v.y : a.x - v.x;
@@ -93,11 +99,7 @@ ResolvedPosition position(Rect a, Rect v, float w, float h, Placement side, Alig
   auto x = a.x + (vertical ? (a.w - w) * f : before ? -w - gap : a.w + gap);
   auto y = a.y + (!vertical ? (a.h - h) * f : before ? -h - gap : a.h + gap);
   side = vertical ? (before ? Placement::top : Placement::bottom) : (before ? Placement::left : Placement::right);
-  return {side,
-          {v.x + std::clamp(x - v.x, 0.f, std::max(0.f, v.w - w)),
-           v.y + std::clamp(y - v.y, 0.f, std::max(0.f, v.h - h)),
-           w,
-           h}};
+  return {side, {constrained_origin(x, v.x, v.w, w), constrained_origin(y, v.y, v.h, h), w, h}};
 }
 bool Root::focus(Id key, bool via) {
   for (auto it = stack.rbegin(); it != stack.rend(); ++it) {

@@ -10,6 +10,7 @@
 #endif
 
 #include "branch_cases.h"
+#include "counting_text_system.h"
 #include "../src/key_codes.h"
 #include "../src/markdown_flags.h"
 namespace regression_case {
@@ -993,22 +994,6 @@ void markdown_text() {
   REQUIRE(style(6) == std::array{false, false, true, false});
 }
 #ifdef GPUI_HAS_WINDOWS
-struct Counting final : gpui::TextSystem {
-  std::reference_wrapper<gpui::TextSystem> native;
-  size_t calls = 0;
-  bool deferred = false;
-  std::unique_ptr<gpui::TextLayout> shape_styled(const gpui::ShapingRequest& request) override {
-    ++calls;
-    return native.get().shape_styled(request);
-  }
-  explicit Counting(gpui::TextSystem& base) : native(base) {}
-  bool uniform_ascii_rows() const noexcept override { return deferred && native.get().uniform_ascii_rows(); }
-  std::unique_ptr<gpui::TextLayout> shape(
-      const std::string& text, float width, bool wrap, float size, bool rtl) override {
-    ++calls;
-    return native.get().shape(text, width, wrap, size, rtl);
-  }
-};
 std::string sentences(size_t count) {
   std::string text;
   for (size_t i = 0; i < count; ++i)
@@ -1077,7 +1062,7 @@ void carets(gpui::TextSystem& sys) {
 }
 // Navigation and deletion must not shape the paragraphs they do not touch.
 void large_documents(gpui::TextSystem& sys) {
-  Counting counter(sys);
+  kit_test::CountingTextSystem counter(sys);
   const auto text = sentences(2000);
   for (const bool wrap : {false, true}) {
     Input input(counter, regression_case::width, true, false, wrap);
@@ -1143,7 +1128,7 @@ void large_documents(gpui::TextSystem& sys) {
 }
 // Painting must only measure the paragraphs in view.
 void large_selection(gpui::TextSystem& sys) {
-  Counting counter(sys);
+  kit_test::CountingTextSystem counter(sys);
   counter.deferred = true;
   Input input(counter, regression_case::width, true, false, false);
   input.commit(sentences(regression_case::sentence_count));
@@ -1183,7 +1168,7 @@ void large_selection(gpui::TextSystem& sys) {
 // The cache must hold a document of any length, and let go of a closed one.
 void layout_caches(gpui::TextSystem& sys) {
   static_assert(!std::is_copy_constructible_v<gpui::LayoutCache> && !std::is_move_constructible_v<gpui::LayoutCache>);
-  Counting counter(sys);
+  kit_test::CountingTextSystem counter(sys);
   gpui::LayoutCache cache(counter);
   std::string source;
   for (size_t i = 0; i < regression_case::paragraph_count; ++i)
@@ -1420,7 +1405,7 @@ void visible_flows(gpui::TextSystem& sys) {
     source += "paragraph " + std::to_string(i) + " with enough text to wrap\n\n";
   const auto doc = std::make_shared<const Document>(markdown(source));
   const auto size = doc->display.size();
-  Counting counter(sys);
+  kit_test::CountingTextSystem counter(sys);
   gpui::LayoutCache cache(counter);
   InlineFlow flow(doc);
   REQUIRE(flow.measure(cache, small_scroll) == regression_case::sentence_count && !flow.settled());
@@ -1628,7 +1613,7 @@ void compact_edits(gpui::TextSystem& sys) {
   constexpr size_t depth = 100;
   constexpr float outer = 320;
   constexpr float height = 120;
-  Counting counter(sys);
+  kit_test::CountingTextSystem counter(sys);
   Input input(counter, outer, true);
   input.commit(sentences(depth));
   const gpui::Rect box{0, 0, outer, height};
@@ -1668,7 +1653,7 @@ void compact_edits(gpui::TextSystem& sys) {
   REQUIRE(field.handle({Kind::backspace}) && field.model().text() == "xyza");
 }
 void flow_regressions(gpui::TextSystem& sys) {
-  Counting counter(sys);
+  kit_test::CountingTextSystem counter(sys);
   gpui::LayoutCache cache(counter);
   constexpr float width = 120, height = 100;
   constexpr auto code_length = 120;
@@ -2365,7 +2350,7 @@ void adaptive_text() {
   constexpr size_t samples = 256, long_line = 17000, caret_length = 8192;
   constexpr float width = 320, height = 100;
   auto system = adaptive_windows_text();
-  Counting counter(*system);
+  kit_test::CountingTextSystem counter(*system);
   TextCache cache(counter);
   auto held = cache.shape("held", width);
   REQUIRE(cache.shape("held", width) == held && cache.stats().hits == 1);
@@ -2426,7 +2411,7 @@ void adaptive_text() {
 }
 void row_retirement(gpui::TextSystem& sys) {
   constexpr size_t lines = 9000, repeats = 160;
-  Counting counter(sys);
+  kit_test::CountingTextSystem counter(sys);
   counter.deferred = true;
   Input input(counter, regression_case::width, true, false, false);
   const auto data = sentences(lines);
@@ -2571,7 +2556,41 @@ void shared_highlights() {
   REQUIRE(service.stats().entries == 1);
 }
 
+void overlay_bounds() {
+  constexpr Rect viewport{11, 17, 83, 51};
+  for (auto corner : {Corner::top_left, Corner::bottom_right})
+    REQUIRE(corner_position(0, 0, viewport.w * 2, viewport.h * 2, viewport, corner) == viewport);
+  for (auto side : {Placement::top, Placement::right}) {
+    REQUIRE(position(viewport, viewport, viewport.w * 2, viewport.h * 2, side).bounds == viewport);
+    const auto empty = position(viewport, viewport, -1, -1, side);
+    REQUIRE(empty.bounds.w == 0 && empty.bounds.h == 0);
+  }
+}
+#ifdef GPUI_HAS_WINDOWS
+void flow_boundaries(gpui::TextSystem& sys) {
+  const auto doc = std::make_shared<const Document>(markdown("one\n\ntwo\n\nthree"));
+  InlineFlow flow(doc);
+  TextCache cache(sys);
+  flow.layout(cache, regression_case::width, 1);
+  flow.measure(cache, doc->display.size());
+  const auto second = doc->display.find("two");
+  const auto boxes = flow.selection({0, 1});
+  REQUIRE(!boxes.empty());
+  const auto line = boxes.front().h;
+  flow.layout(cache, regression_case::width, line);
+  flow.reveal(cache, second);
+  const auto visible = flow.selection({second, second + 1});
+  REQUIRE(!visible.empty());
+  const auto box = visible.front();
+  REQUIRE(flow.hit(box.x, box.y + box.h / 2) == second);
+  flow.scroll_to(cache, flow.height());
+  REQUIRE(flow.hit(0, line / 2) == doc->display.find("three"));
+  flow.scroll_to(cache, 0);
+  REQUIRE(flow.scroll(cache, -line) == -line && flow.offset() == 0);
+}
+#endif
 void regressions() {
+  overlay_bounds();
   shared_highlights();
   compact_storage();
   sparse_tables();
@@ -2602,6 +2621,7 @@ void regressions() {
   markdown_text();
 #ifdef GPUI_HAS_WINDOWS
   const auto sys = gpui::windows_text();
+  flow_boundaries(*sys);
   private_shaping(*sys);
   adaptive_text();
   row_retirement(*sys);

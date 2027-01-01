@@ -62,18 +62,9 @@ Input::Drop detail::send_text(void* window, std::string_view text, bool allow_mo
   auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), size, nullptr, 0);
   if (!count)
     return Drop::cancel;
-  auto hr = OleInitialize(nullptr);
-  if (FAILED(hr))
+  OleApartment apartment;
+  if (!apartment.initialized())
     return Drop::cancel;
-  struct Apartment {
-    Apartment() = default;
-    Apartment(const Apartment&) = delete;
-    Apartment& operator=(const Apartment&) = delete;
-    Apartment(Apartment&&) = delete;
-    Apartment& operator=(Apartment&&) = delete;
-
-    ~Apartment() { OleUninitialize(); }
-  } apartment;
   Microsoft::WRL::ComPtr<IDataObject> data;
   if (FAILED(SHCreateDataObject(nullptr, 0, nullptr, nullptr, IID_PPV_ARGS(&data))))
     return Drop::cancel;
@@ -95,7 +86,7 @@ Input::Drop detail::send_text(void* window, std::string_view text, bool allow_mo
     return Drop::cancel;
   }
   DWORD effect = 0;
-  hr = transfer(
+  const auto hr = transfer(
       static_cast<HWND>(window), data.Get(), nullptr, DROPEFFECT_COPY | (allow_move ? DROPEFFECT_MOVE : 0), &effect);
   if (hr != DRAGDROP_S_DROP)
     return Drop::cancel;

@@ -1,3 +1,4 @@
+#include "height_tree.h"
 #include <gpui_kit/flow.h>
 
 #include <bit>
@@ -5,6 +6,7 @@
 #include <iterator>
 #include <limits>
 #include <span>
+#include <utility>
 namespace gpui_kit {
 namespace {
 // Paragraphs that keep their layouts on each side of the view.
@@ -37,26 +39,14 @@ void InlineFlow::View::update(size_t index) {
   }
 }
 double InlineFlow::View::prefix(size_t index) const {
-  double sum = 0;
-  for (auto node = tree.size() / 2 + index; node > 1; node /= 2)
-    if (node % 2)
-      sum += tree[node - 1].height;
-  return sum;
+  return detail::prefix_height(tree, index, &Extent::height);
 }
 size_t InlineFlow::View::locate(double& y) const {
   if (y >= tree[1].height) {
     y = paragraphs.back().height;
     return paragraphs.size() - 1;
   }
-  size_t node = 1;
-  while (node < tree.size() / 2) {
-    node *= 2;
-    if (y >= tree[node].height) {
-      y -= tree[node].height;
-      ++node;
-    }
-  }
-  return node - tree.size() / 2;
+  return detail::locate_height(tree, y, &Extent::height);
 }
 InlineFlow::InlineFlow(std::shared_ptr<const Document> d) : doc(std::move(d)) {
   if (!doc)
@@ -344,6 +334,16 @@ void InlineFlow::trim() {
 }
 // Give everything in view an exact layout, so that no estimate is painted.
 // Returns the distance that the view moved up to stay inside the document.
+double InlineFlow::normalize_anchor(LayoutSource cache) {
+  auto& place = view.place;
+  while (place.within < 0 && place.anchor > 0) {
+    lay(cache, --place.anchor);
+    place.within += view.paragraphs[place.anchor].height;
+  }
+  if (place.within < 0)
+    return std::exchange(place.within, 0.);
+  return 0;
+}
 double InlineFlow::fill(LayoutSource cache) {
   const auto& all = view.paragraphs;
   auto& place = view.place;
@@ -369,14 +369,7 @@ double InlineFlow::fill(LayoutSource cache) {
     if (const auto gap = place.height - extend(); gap > 0) {
       moved = gap;
       place.within -= gap;
-      while (place.within < 0 && place.anchor > 0) {
-        lay(cache, --place.anchor);
-        place.within += all[place.anchor].height;
-      }
-      if (place.within < 0) {
-        moved += place.within;
-        place.within = 0;
-      }
+      moved += normalize_anchor(cache);
       extend();
     }
   }
@@ -423,16 +416,8 @@ double InlineFlow::scroll(LayoutSource cache, double delta) {
     return delta - std::clamp(delta, -origin, std::max(0., limit - origin));
   }
   return attempt([&] {
-    double unused = 0;
     place.within += delta;
-    while (place.within < 0 && place.anchor > 0) {
-      lay(cache, --place.anchor);
-      place.within += all[place.anchor].height;
-    }
-    if (place.within < 0) {
-      unused = place.within;
-      place.within = 0;
-    }
+    const auto unused = normalize_anchor(cache);
     while (place.anchor + 1 < all.size()) {
       lay(cache, place.anchor);
       if (place.within < all[place.anchor].height)
@@ -486,11 +471,7 @@ gpui::Rect InlineFlow::reveal(LayoutSource cache, size_t byte) {
       } else if (!seen || top() + y + caret.h > place.height) {
         place.anchor = index;
         place.within = y + caret.h - place.height;
-        while (place.within < 0 && place.anchor > 0) {
-          lay(cache, --place.anchor);
-          place.within += all[place.anchor].height;
-        }
-        place.within = std::max(0., place.within);
+        normalize_anchor(cache);
       }
       fill(cache);
     }
@@ -508,48 +489,53 @@ gpui::Rect InlineFlow::reveal(LayoutSource cache, size_t byte) {
     return caret;
   });
 }
+template <class Visit>
+void InlineFlow::visit_visible(Visit visit) const {
+  auto top = -view.place.within;
+  for (auto i = view.place.anchor; i < view.place.end; ++i) {
+    const auto& p = view.paragraphs[i];
+    const float shift = p.wide ? static_cast<float>(horizontal.offset()) : 0;
+    for (const auto& piece : *p.pieces) {
+      if (!visit(piece, shift, top))
+        return;
+      top += piece.advance;
+    }
+  }
+}
 size_t InlineFlow::hit(float x, float y) const {
   // Find the nearest text by its box first. A native hit test is expensive, and
   // only the nearest piece needs one.
   const Piece* nearest = nullptr;
   auto distance = std::numeric_limits<double>::infinity();
   float left = 0, down = 0;
-  auto top = -view.place.within;
-  for (auto i = view.place.anchor; i < view.place.end && distance > 0; ++i) {
-    const auto& p = view.paragraphs[i];
-    for (const auto& piece : *p.pieces) {
-      const auto dx = x + (p.wide ? static_cast<float>(horizontal.offset()) : 0);
-      const auto dy = static_cast<float>(y - top);
-      const double delta = std::abs(dx - std::clamp(dx, 0.f, piece.width)) +
-                           line_weight * std::abs(dy - std::clamp(dy, 0.f, piece.height));
-      if (delta < distance) {
-        distance = delta;
-        nearest = &piece;
-        left = dx;
-        down = dy;
-      }
-      top += piece.advance;
+  visit_visible([&](const Piece& piece, float shift, double top) {
+    const auto dx = x + shift;
+    const auto dy = static_cast<float>(y - top);
+    const double delta = std::abs(dx - std::clamp(dx, 0.f, piece.width)) +
+                         line_weight * std::abs(dy - std::clamp(dy, 0.f, piece.height));
+    if (delta < distance) {
+      distance = delta;
+      nearest = &piece;
+      left = dx;
+      down = dy;
     }
-  }
+    return distance > 0;
+  });
   return nearest ? nearest->bytes.first + nearest->shape->hit(left, down) : 0;
 }
 std::vector<gpui::Rect> InlineFlow::selection(gpui::TextRange r) const {
   std::vector<gpui::Rect> boxes;
-  auto top = -view.place.within;
-  for (auto i = view.place.anchor; i < view.place.end; ++i) {
-    const auto& p = view.paragraphs[i];
-    for (const auto& piece : *p.pieces) {
-      const auto a = std::max(r.first, piece.bytes.first), b = std::min(r.last, piece.bytes.last);
-      if (a < b)
-        for (auto box : piece.shape->selection(a - piece.bytes.first, b - piece.bytes.first)) {
-          box.x -= p.wide ? static_cast<float>(horizontal.offset()) : 0;
-          box.y = static_cast<float>(box.y + top);
-          if (box.y + box.h > 0 && box.y < view.place.height)
-            boxes.push_back(box);
-        }
-      top += piece.advance;
-    }
-  }
+  visit_visible([&](const Piece& piece, float shift, double top) {
+    const auto a = std::max(r.first, piece.bytes.first), b = std::min(r.last, piece.bytes.last);
+    if (a < b)
+      for (auto box : piece.shape->selection(a - piece.bytes.first, b - piece.bytes.first)) {
+        box.x -= shift;
+        box.y = static_cast<float>(box.y + top);
+        if (box.y + box.h > 0 && box.y < view.place.height)
+          boxes.push_back(box);
+      }
+    return true;
+  });
   return boxes;
 }
 void InlineFlow::paint(gpui::Scene& scene,
