@@ -25,4 +25,15 @@ size_t locate_height(const Tree& tree, double& y, Height height = {}) {
   }
   return node - tree.size() / 2;
 }
+// Recompute the ancestors of an inclusive range of leaves.
+template <class Tree, class Combine = std::plus<>>
+void refresh_heights(Tree& tree, size_t first, size_t last, Combine combine = {}) {
+  const auto base = tree.size() / 2;
+  for (first += base, last += base; first > 1;) {
+    first /= 2;
+    last /= 2;
+    for (auto n = first; n <= last; ++n)
+      tree[n] = combine(tree[2 * n], tree[2 * n + 1]);
+  }
+}
 }  // namespace gpui_kit::detail

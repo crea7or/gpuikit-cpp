@@ -2228,6 +2228,40 @@ size_t visited_cells(const std::string& source, unsigned flags) {
   return visits;
 }
 #endif
+void shared_helpers() {
+  // Showing a span moves the offset no further than needed.
+  struct Shown {
+    double first, last, offset;
+  };
+  constexpr double content = 100, height = 20;
+  constexpr std::array spans{Shown{30, 35, 15}, Shown{20, 25, 15}, Shown{10, 15, 10}, Shown{100, 200, 80}};
+  Scrollbar bar;
+  bar.resize(content, height);
+  for (const auto& span : spans) {
+    bar.show(span.first, span.last);
+    REQUIRE(bar.offset() == span.offset);
+  }
+
+  constexpr Id panel = 7;
+  Choices tabs(ChoiceMode::tabs);
+  REQUIRE(!tabs.selection());
+  tabs.reset({{1, "one", true}, {2, "two", false, panel}});
+  REQUIRE(tabs.selection() && tabs.selection()->id == 2 && tabs.active_panel() == panel);
+  tabs.reset({{1, "one", true}});
+  REQUIRE(!tabs.selection() && !tabs.active_panel() && !tabs.cursor());
+  tabs.cancel();
+  REQUIRE(!tabs.cursor());
+
+  // Negative time does not rewind a switch.
+  constexpr Time quarter{40};
+  constexpr float middle = .5f, later = .75f;
+  Switch toggle{{Check::on}, middle};
+  gpui::Scene scene;
+  toggle.paint(scene, 1, box, "toggle", {}, -quarter);
+  REQUIRE(toggle.position == middle);
+  toggle.paint(scene, 1, box, "toggle", {}, quarter);
+  REQUIRE(toggle.position == later);
+}
 void sparse_tables() {
   const auto cells = [](const Document& doc) {
     return static_cast<size_t>(std::ranges::count(doc.nodes, NodeKind::cell, &MarkdownNode::kind));
@@ -2594,6 +2628,7 @@ void regressions() {
   shared_highlights();
   compact_storage();
   sparse_tables();
+  shared_helpers();
   shared_control_events();
   keyboard_controls();
   coinciding_thumbs();

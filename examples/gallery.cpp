@@ -1,4 +1,13 @@
 #include <span>
+#include "display_gallery.h"
+#include "settings_gallery.h"
+#include "composition_gallery.h"
+#include "overlay_gallery.h"
+#include "data_gallery.h"
+#include "date_gallery.h"
+#include "editing_gallery.h"
+#include "dock_gallery.h"
+#include "chart_gallery.h"
 #include "gallery_view.h"
 
 namespace gallery_check {
@@ -86,6 +95,185 @@ static bool check_editor_events(Gallery& view) {
 int main(int argc, char** argv) try {
   const std::span arguments(argv, static_cast<size_t>(argc));
   App app;
+  if (argc == 2 &&
+      (std::string_view(arguments[1]) == "--charts" || std::string_view(arguments[1]) == "--charts-check")) {
+    auto demo = std::make_shared<chart_gallery::Story>();
+    demo->check = std::string_view(arguments[1]) == "--charts-check";
+    auto result = windows(false, demo->check)->run(app, {demo}, demo->check ? Mode::warp : Mode::automatic);
+    if (demo->check) {
+      if (!demo->painted || !demo->route({Kind::activate}, chart_gallery::page))
+        return 1;
+      gpui::Window host;
+      host.commit(demo->render(chart_gallery::width, chart_gallery::height, host.focus));
+      for (auto& chart : demo->charts)
+        if (!chart.mark_count())
+          return 1;
+    }
+    return result;
+  }
+  if (argc == 2 && (std::string_view(arguments[1]) == "--dock" || std::string_view(arguments[1]) == "--dock-check")) {
+    auto demo = std::make_shared<dock_gallery::Story>();
+    demo->check = std::string_view(arguments[1]) == "--dock-check";
+    auto other = std::make_shared<dock_gallery::Story>();
+    other->check = demo->check;
+    if (demo->check) {
+      if (!other->dock.move(dock_gallery::source, {dock_gallery::documents, gpui_kit::DockEdge::right}))
+        return 1;
+      auto result = windows(false, true)->run(app, {demo, other}, Mode::warp);
+      return demo->painted && other->painted && other->route({Kind::activate}, dock_gallery::load_id) &&
+                     demo->dock.dump() == other->dock.dump()
+                 ? result
+                 : 1;
+    }
+    return windows(false, false)->run(app, {demo}, Mode::automatic);
+  }
+  if (argc == 2 &&
+      (std::string_view(arguments[1]) == "--editing" || std::string_view(arguments[1]) == "--editing-check")) {
+    auto demo = std::make_shared<editing_gallery::Story>();
+    demo->check = std::string_view(arguments[1]) == "--editing-check";
+    auto result = windows(false, demo->check)->run(app, {demo}, demo->check ? Mode::warp : Mode::automatic);
+    if (demo->check) {
+      gpui::Window host;
+      auto draw = [&] {
+        host.commit(demo->render(editing_gallery::width, editing_gallery::height, host.focus));
+      };
+      draw();
+      if (!demo->painted || !demo->route({Kind::activate}, editing_gallery::mode_id) || !demo->diff.next_change())
+        return 1;
+      draw();
+      if (!demo->editor.find("count") || !demo->route({Kind::input, 0, 0, "size"}, editing_gallery::editor_id))
+        return 1;
+      draw();
+    }
+    return result;
+  }
+  if (argc == 2 && (std::string_view(arguments[1]) == "--dates" || std::string_view(arguments[1]) == "--dates-check")) {
+    auto demo = std::make_shared<date_gallery::Story>();
+    demo->check = std::string_view(arguments[1]) == "--dates-check";
+    auto result = windows(false, demo->check)->run(app, {demo}, demo->check ? Mode::warp : Mode::automatic);
+    if (demo->check) {
+      gpui::Window host;
+      auto draw = [&] {
+        host.commit(demo->render(date_gallery::width, date_gallery::height, host.focus));
+      };
+      draw();
+      if (!demo->painted || !demo->range.open())
+        return 1;
+      auto expanded = demo->render(date_gallery::width, date_gallery::height, host.focus);
+      if (std::ranges::find(expanded.nodes, date_gallery::inline_calendar, &gpui::Element::id) != expanded.nodes.end())
+        return 1;
+      host.commit(std::move(expanded));
+      if (!demo->range.dismiss() ||
+          !demo->route({Kind::activate}, date_gallery::schedule + gpui_kit::date_defaults::field_ids))
+        return 1;
+      draw();
+    }
+    return result;
+  }
+  if (argc == 2 && (std::string_view(arguments[1]) == "--data" || std::string_view(arguments[1]) == "--data-check")) {
+    auto demo = std::make_shared<data_gallery::Story>();
+    demo->check = std::string_view(arguments[1]) == "--data-check";
+    auto result = windows(false, demo->check)->run(app, {demo}, demo->check ? Mode::warp : Mode::automatic);
+    if (demo->check) {
+      gpui::Window host;
+      auto draw = [&] {
+        host.commit(demo->render(data_gallery::width, data_gallery::height, host.focus));
+      };
+      if (!demo->painted || !demo->combo.open())
+        return 1;
+      draw();
+      demo->combo.set_query("10000");
+      draw();
+      if (!demo->route({Kind::activate}, data_gallery::first_choice + data_gallery::records - 1) ||
+          demo->table.cursor() != data_gallery::first_record + data_gallery::records - 1)
+        return 1;
+      draw();
+    }
+    return result;
+  }
+  if (argc == 2 &&
+      (std::string_view(arguments[1]) == "--overlays" || std::string_view(arguments[1]) == "--overlays-check")) {
+    auto demo = std::make_shared<overlay_gallery::Story>();
+    demo->check = std::string_view(arguments[1]) == "--overlays-check";
+    auto result = windows(false, demo->check)->run(app, {demo}, demo->check ? Mode::warp : Mode::automatic);
+    if (demo->check) {
+      if (!demo->painted)
+        return 1;
+      gpui::Window host;
+      auto draw = [&] {
+        host.commit(demo->render(overlay_gallery::width, overlay_gallery::height, host.focus));
+      };
+      draw();
+      demo->run(overlay_gallery::show_sheet);
+      draw();
+      demo->run(overlay_gallery::ask);
+      draw();
+      if (!demo->route({Kind::activate}, overlay_gallery::cancel) ||
+          demo->root.focus().top() != overlay_gallery::drawer)
+        return 1;
+      draw();
+      if (!demo->route({Kind::activate}, overlay_gallery::close) || demo->root.focus().top())
+        return 1;
+      demo->run(overlay_gallery::notify);
+      draw();
+    }
+    return result;
+  }
+  if (argc == 2 &&
+      (std::string_view(arguments[1]) == "--workspace" || std::string_view(arguments[1]) == "--workspace-check")) {
+    auto story = std::make_shared<composition_gallery::Story>();
+    story->check = std::string_view(arguments[1]) == "--workspace-check";
+    const auto result = windows(false, story->check)->run(app, {story}, story->check ? Mode::warp : Mode::automatic);
+    if (story->check) {
+      if (!story->painted)
+        return 1;
+      gpui::Window preview;
+      for (auto target : {composition_gallery::details,
+                          composition_gallery::summary,
+                          composition_gallery::preferences,
+                          composition_gallery::alerts,
+                          composition_gallery::library,
+                          composition_gallery::docs}) {
+        if (!story->route({Kind::activate}, target))
+          return 1;
+        preview.commit(story->render(composition_gallery::width, composition_gallery::height, preview.focus));
+      }
+      if (story->nav.current() != composition_gallery::home || story->check_box.state != gpui_kit::Check::on)
+        return 1;
+    }
+    return result;
+  }
+  if (argc == 2 &&
+      (std::string_view(arguments[1]) == "--settings" || std::string_view(arguments[1]) == "--settings-check")) {
+    auto settings = std::make_shared<settings_gallery::Story>();
+    settings->check = std::string_view(arguments[1]) == "--settings-check";
+    const auto result =
+        windows(false, settings->check)->run(app, {settings}, settings->check ? Mode::warp : Mode::automatic);
+    if (settings->check) {
+      if (!settings->painted)
+        return 1;
+      const auto volume = settings->slider_area;
+      settings->route({Kind::down, volume.x, volume.y}, settings_gallery::slider_id);
+      if (!settings->slider.captured)
+        return 1;
+      settings->route({Kind::up, volume.right(), volume.y}, settings_gallery::color_id);
+      if (settings->slider.captured || settings->color.expanded() ||
+          settings->slider.first != settings_gallery::maximum)
+        return 1;
+    }
+    return result;
+  }
+  if (argc == 2 &&
+      (std::string_view(arguments[1]) == "--display" || std::string_view(arguments[1]) == "--display-check")) {
+    auto display = std::make_shared<display_gallery::Story>();
+    display->check = std::string_view(arguments[1]) == "--display-check";
+    auto tokens = *display->theme.snapshot();
+    tokens.reduced_motion = kit::system_reduced_motion();
+    display->theme.set(tokens);
+    const auto status =
+        windows(false, display->check)->run(app, {display}, display->check ? Mode::warp : Mode::automatic);
+    return display->check && !display->painted ? 1 : status;
+  }
   auto view = std::make_shared<Gallery>(app);
   if (argc == 2 && std::string_view(arguments[1]) == "--acceptance") {
     view->acceptance.emplace();

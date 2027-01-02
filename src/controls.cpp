@@ -1,4 +1,5 @@
 #include "key_codes.h"
+#include "motion.h"
 #include <gpui_kit/backend.h>
 #include <gpui_kit/controls.h>
 
@@ -15,15 +16,25 @@ constexpr auto toast_width = 320.f;
 constexpr auto toast_bottom = 56;
 constexpr auto digit_layer = 6;
 constexpr auto focus_width = 2.f;
-constexpr auto continuation = 0x80;
-constexpr auto prefix_mask = 0xc0;
 constexpr auto otp_layer = 5;
 constexpr auto wide_zero = 0x90;
 constexpr auto wide_nine = 0x99;
 size_t cell_count(std::string_view text) {
-  return static_cast<size_t>(std::ranges::count_if(text, [](char c) {
-    return (c & prefix_mask) != continuation;
-  }));
+  return text.size() - static_cast<size_t>(std::ranges::count_if(text, gpui::is_utf8_continuation));
+}
+size_t previous_cell(std::string_view text, size_t byte) {
+  if (byte)
+    --byte;
+  while (byte && gpui::is_utf8_continuation(text[byte]))
+    --byte;
+  return byte;
+}
+size_t next_cell(std::string_view text, size_t byte) {
+  if (byte < text.size())
+    ++byte;
+  while (byte < text.size() && gpui::is_utf8_continuation(text[byte]))
+    ++byte;
+  return byte;
 }
 constexpr auto slider_intervals = 100;
 constexpr auto disabled_opacity = .5f;
@@ -105,7 +116,7 @@ bool Root::focus(Id key, bool via) {
   for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
     if (std::ranges::find(it->controls, key) != it->controls.end())
       break;
-    if (it->kind != Layer::popover)
+    if (it->trap && it->kind != Layer::popover)
       return false;
   }
   focused = key;
@@ -126,6 +137,18 @@ bool Root::dismiss(Id key) {
   focused = stack.back().restore;
   keyboard = stack.back().restore_keyboard;
   stack.pop_back();
+  return true;
+}
+bool Root::remove(Id key) {
+  if (key == top())
+    return dismiss(key);
+  auto it = std::ranges::find(stack, key, &Overlay::key);
+  if (it == stack.end())
+    return false;
+  auto& next = *std::next(it);
+  next.restore = it->restore;
+  next.restore_keyboard = it->restore_keyboard;
+  stack.erase(it);
   return true;
 }
 void Root::deactivate() {
@@ -212,16 +235,14 @@ void Choices::reset(std::vector<Option> next) {
   std::erase_if(chosen, [&](Id k) {
     return !enabled.contains(k);
   });
-  if (!enabled.contains(active)) {
-    active = 0;
-    for (auto& o : options)
-      if (!o.disabled) {
-        active = o.id;
-        break;
-      }
-  }
+  if (!enabled.contains(active))
+    active = first_enabled();
   if (mode == ChoiceMode::tabs && chosen.empty())
     accept();
+}
+Id Choices::first_enabled() const {
+  const auto found = std::ranges::find(options, false, &Option::disabled);
+  return found == options.end() ? 0 : found->id;
 }
 bool Choices::move(bool forward, bool rtl) {
   if (!active)
@@ -249,11 +270,15 @@ void Choices::accept() {
   if (notify)
     notify(active, selected(active));
 }
-Id Choices::active_panel() const {
-  for (auto& option : options)
+const Option* Choices::selection() const {
+  for (const auto& option : options)
     if (selected(option.id))
-      return option.panel;
-  return 0;
+      return &option;
+  return nullptr;
+}
+Id Choices::active_panel() const {
+  const auto* option = selection();
+  return option ? option->panel : 0;
 }
 bool Choices::handle(const gpui::Event& e, Id id, bool rtl) {
   if (is_binding_key(e) && e.code >= key_code::left && e.code <= key_code::down)
@@ -268,14 +293,7 @@ bool Choices::handle(const gpui::Event& e, Id id, bool rtl) {
   return true;
 }
 void Choices::cancel() {
-  if (!chosen.empty())
-    active = *chosen.begin();
-  else
-    for (auto& o : options)
-      if (!o.disabled) {
-        active = o.id;
-        break;
-      }
+  active = chosen.empty() ? first_enabled() : *chosen.begin();
 }
 gpui::Scene Choices::present(Rect box, float stride, size_t first, size_t count) const {
   gpui::Scene scene;
@@ -357,25 +375,23 @@ gpui::Element Slider::present(Id id, Rect box, double v) const {
   return e;
 }
 bool OtpInput::navigate(unsigned key) {
+  if (disabled)
+    return false;
   if (key == key_code::home)
     caret = 0;
   else if (key == key_code::end)
     caret = code.size();
-  else if (key == key_code::left) {
-    if (caret)
-      --caret;
-    while (caret && (code[caret] & prefix_mask) == continuation)
-      --caret;
-  } else if (key == key_code::right) {
-    if (caret < code.size())
-      ++caret;
-    while (caret < code.size() && (code[caret] & prefix_mask) == continuation)
-      ++caret;
-  } else
+  else if (key == key_code::left)
+    caret = previous_cell(code, caret);
+  else if (key == key_code::right)
+    caret = next_cell(code, caret);
+  else
     return false;
   return true;
 }
 OtpInput::Event OtpInput::edit(std::string_view s) {
+  if (disabled)
+    return Event::ignored;
   if (s == "backspace" || s == "delete") {
     if (s == "delete") {
       if (caret == code.size())
@@ -384,9 +400,7 @@ OtpInput::Event OtpInput::edit(std::string_view s) {
     }
     if (!caret)
       return Event::ignored;
-    auto i = caret - 1;
-    while (i && (code[i] & prefix_mask) == continuation)
-      --i;
+    const auto i = previous_cell(code, caret);
     code.erase(i, caret - i);
     caret = i;
     return Event::change;
@@ -424,6 +438,8 @@ void OtpInput::paint(gpui::Scene& scene, Id id, Rect box, const ThemeTokens& t, 
   const auto current = std::min(cell_count(std::string_view(code).substr(0, caret)), length - 1);
   gpui::Element group{id, box, "", gpui::Role::group, t.surface};
   group.accessibleName = "Verification code";
+  group.tabStop = group.hitTest = !disabled;
+  group.aria_disabled(disabled);
   group.automationId = "otp-" + std::to_string(id);
   group.activeDescendant = id + 1 + current;
   scene.defer(std::move(group), otp_layer);
@@ -431,10 +447,7 @@ void OtpInput::paint(gpui::Scene& scene, Id id, Rect box, const ThemeTokens& t, 
   size_t byte = 0;
   for (size_t i = 0; i < length; ++i) {
     auto first = byte;
-    if (byte < code.size())
-      ++byte;
-    while (byte < code.size() && (code[byte] & prefix_mask) == continuation)
-      ++byte;
+    byte = next_cell(code, byte);
     gpui::Element e{id + i + 1,
                     {box.x + float(i) * stride, box.y, std::max(0.f, stride - 3), box.h},
                     code.substr(first, byte - first),
@@ -442,11 +455,11 @@ void OtpInput::paint(gpui::Scene& scene, Id id, Rect box, const ThemeTokens& t, 
                     t.background};
     e.parent = id;
     e.hitTest = e.tabStop = false;
-    e.foreground = t.foreground;
+    e.foreground = disabled ? t.disabled : t.foreground;
     e.setPosition = int(i + 1);
     e.setSize = int(length);
     e.accessibleName = "Digit " + std::to_string(i + 1);
-    e.borderWidth = focused && i == current ? focus_width : 1.f;
+    e.borderWidth = !disabled && focused && i == current ? focus_width : 1.f;
     e.borderColor = e.borderWidth > 1 ? t.accent : t.border;
     e.textAtOrigin = true;
     e.align = gpui::TextAlign::center;
@@ -539,18 +552,21 @@ std::vector<Toast> ToastManager::visible() const {
   std::ranges::reverse(result);
   return result;
 }
+float Toast::opacity(bool reduced) const {
+  if (reduced)
+    return 1;
+  if (phase == ToastPhase::starting)
+    return float(age.count()) / toast_enter_ms;
+  if (phase == ToastPhase::ending)
+    return 1 - float(age.count()) / toast_exit_ms;
+  return 1;
+}
 void ToastManager::paint(gpui::Scene& scene, Id base, Rect v, const ThemeTokens& theme) const {
   auto y = v.y + v.h - toast_bottom;
   auto width = std::min(toast_width, v.w);
   auto shown = visible();
   for (auto it = shown.rbegin(); it != shown.rend(); ++it) {
-    float opacity = 1;
-    if (!theme.reduced_motion) {
-      if (it->phase == ToastPhase::starting)
-        opacity = float(it->age.count()) / toast_enter_ms;
-      if (it->phase == ToastPhase::ending)
-        opacity = 1 - float(it->age.count()) / toast_exit_ms;
-    }
+    auto opacity = it->opacity(theme.reduced_motion);
     gpui::Element e{base + it->id,
                     {v.x + (v.w - width) / 2, y + toast_slide * (1 - opacity), width, toast_height},
                     it->text,
@@ -568,8 +584,7 @@ void ToastManager::paint(gpui::Scene& scene, Id base, Rect v, const ThemeTokens&
   }
 }
 float Collapsible::advance(float h, Time dt, bool reduced) {
-  auto change = reduced ? 1.f : std::max(0.f, static_cast<float>(dt.count()) / collapse_ms);
-  progress = std::clamp(progress + (expanded ? change : -change), 0.f, 1.f);
+  progress = detail::advance_progress(progress, expanded, dt, collapse_ms, reduced);
   return h * progress;
 }
 gpui::WindowControl TitleBar::hit(float x, float y) const {

@@ -2,6 +2,7 @@ param([Parameter(Mandatory=$true)][string]$Prefix)
 $ErrorActionPreference='Stop'
 $prefix=(Resolve-Path -LiteralPath $Prefix).Path
 foreach($file in 'bin/kit_gallery.exe','include/gpui_kit/kit.h',
+    'include/gpui_kit/display.h','include/gpui_kit/indicators.h','include/gpui_kit/settings.h','include/gpui_kit/composition.h','include/gpui_kit/overlays.h','include/gpui_kit/data.h','include/gpui_kit/calendar.h','include/gpui_kit/editing.h','include/gpui_kit/diff.h','include/gpui_kit/dock.h','include/gpui_kit/chart.h','share/doc/gpui_kit/lucide/LICENSE',
     'lib/pkgconfig/md4c.pc','lib/pkgconfig/lunasvg.pc','lib/pkgconfig/plutovg.pc',
     'share/doc/gpui_kit/docs/licenses/LICENSE-APACHE','share/doc/gpui_kit/LICENSE',
     'share/doc/gpui_kit/docs/preview.md','share/doc/gpui_kit/docs/api.md',

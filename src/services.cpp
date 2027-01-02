@@ -8,7 +8,6 @@
 namespace gpui_kit {
 namespace {
 constexpr auto max_language_bytes = 64;
-constexpr auto max_source_bytes = 65536;
 constexpr auto work_budget_ms = 50;
 }  // namespace
 
@@ -100,8 +99,8 @@ bool Highlighter::request(gpui::Id id,
   Impl::Requests::node_type stale;
   std::lock_guard lock(p.mutex);
   stale = p.clear(id);
-  if (!callback || owner.expired() || p.current.size() >= p.capacity || source.size() > max_source_bytes ||
-      language.size() > max_language_bytes)
+  if (!callback || owner.expired() || p.current.size() >= p.capacity ||
+      source.size() > flow_defaults::highlight_source_bytes || language.size() > max_language_bytes)
     return false;
   auto ticket = ++p.serial;
   const auto* hit = p.cache.find([&](const auto& item) {

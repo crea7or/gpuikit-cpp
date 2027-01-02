@@ -1,4 +1,5 @@
 #include "height_tree.h"
+#include "motion.h"
 #include <gpui_kit/events.h>
 #include <gpui_kit/scroll.h>
 
@@ -13,7 +14,7 @@ constexpr auto bar_width = 6.f;
 constexpr auto min_thumb_length = 18.;
 constexpr auto rounding = 1e-6;
 constexpr auto fade_duration_ms = 200.f;
-constexpr auto fade_end = 2200ms;
+constexpr std::chrono::milliseconds fade_end{scroll_defaults::fade_end_ms};
 constexpr auto fade_start = 2000ms;
 }  // namespace
 
@@ -62,6 +63,12 @@ double Scrollbar::wheel(double delta) {
   if (pos_ != before)
     reveal();
   return delta - (pos_ - before);
+}
+void Scrollbar::show(double first, double last) {
+  if (first < pos_)
+    wheel(first - pos_);
+  else if (last > pos_ + view_)
+    wheel(last - pos_ - view_);
 }
 std::pair<double, double> Scrollbar::thumb(double track) const {
   dimension(track);
@@ -142,16 +149,6 @@ bool MessageScroller::reset(std::span<const Row> batch) {
   *this = std::move(next);
   return true;
 }
-// Recompute the ancestors of an inclusive range of leaves.
-void MessageScroller::refresh_sums(size_t first, size_t last) {
-  const auto base = sums.size() / 2;
-  for (first += base, last += base; first > 1;) {
-    first /= 2;
-    last /= 2;
-    for (auto n = first; n <= last; ++n)
-      sums[n] = sums[2 * n] + sums[2 * n + 1];
-  }
-}
 // Schedule new rows and their neighbors for measurement.
 void MessageScroller::forget(size_t start, size_t inserted) {
   scan = std::min(scan, start);
@@ -182,15 +179,15 @@ bool MessageScroller::append_rows(std::span<const Row> batch, std::unordered_map
     std::ranges::copy(std::span(sums).subspan(base, start), tree.begin() + static_cast<std::ptrdiff_t>(wider));
     sums.swap(tree);
     if (start)
-      refresh_sums(0, start - 1);
+      detail::refresh_heights(sums, 0, start - 1);
   }
   const auto leaf = sums.size() / 2 + start;
   for (size_t i = 0; i < batch.size(); ++i)
     sums[leaf + i] = batch[i].height;
-  refresh_sums(start, count - 1);
+  detail::refresh_heights(sums, start, count - 1);
   if (!std::isfinite(sums[1])) {
     std::fill_n(sums.begin() + static_cast<std::ptrdiff_t>(leaf), batch.size(), 0.);
-    refresh_sums(start, count - 1);
+    detail::refresh_heights(sums, start, count - 1);
     return false;
   }
   rows.insert(rows.end(), batch.begin(), batch.end());
@@ -241,8 +238,7 @@ bool MessageScroller::splice(size_t start, size_t remove, std::span<const Row> i
   std::vector<double> tree(2 * base);
   for (size_t i = 0; i < next.size(); ++i)
     tree[base + i] = next[i].height;
-  for (auto i = base; --i;)
-    tree[i] = tree[i * 2] + tree[i * 2 + 1];
+  detail::refresh_heights(tree, 0, base - 1);
   if (!std::isfinite(tree[1]))
     return false;
   // Map a current row to its place after the splice.
@@ -267,9 +263,7 @@ bool MessageScroller::splice(size_t start, size_t remove, std::span<const Row> i
     }
     if (auto found = locate(i)) {
       desired = i == anchor ? hidden_part(position - prefix(i), rows[i].height, tree[base + *found]) : 0;
-      for (auto n = base + *found; n > 1; n /= 2)
-        if (n % 2)
-          desired += tree[n - 1];
+      desired += detail::prefix_height(tree, *found);
     } else
       desired = 0;
   }
@@ -331,10 +325,8 @@ bool MessageScroller::remeasure(uint64_t generation, std::span<const Row> batch)
   auto anchor = first(position);
   auto within = position - prefix(anchor);
   auto update = [&](size_t i, double value) {
-    auto n = sums.size() / 2 + i;
-    sums[n] = value;
-    while ((n /= 2) != 0)
-      sums[n] = sums[2 * n] + sums[2 * n + 1];
+    sums[sums.size() / 2 + i] = value;
+    detail::refresh_heights(sums, i, i);
   };
   for (auto [i, h] : updates)
     update(i, h);
@@ -448,9 +440,7 @@ double MessageScroller::wheel(double delta) {
 float MessageScroller::transition(std::chrono::milliseconds elapsed, bool reduced) {
   if (elapsed.count() < 0)
     throw std::invalid_argument("negative duration");
-  auto step = reduced ? 1.f : float(elapsed.count()) / transition_ms;
-  progress = std::clamp(progress + (scrolled_up() ? step : -step), 0.f, 1.f);
-  return progress;
+  return progress = detail::advance_progress(progress, scrolled_up(), elapsed, transition_ms, reduced);
 }
 bool MessageScroller::handle(const gpui::Event& e, gpui::Id target, const MessageRenderers& slots) {
   using gpui::Kind;

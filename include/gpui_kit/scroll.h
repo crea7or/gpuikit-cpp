@@ -21,6 +21,8 @@ class Scrollbar {
   double offset() const { return pos_; }
   double limit() const { return std::max(0., extent_ - view_); }
   double wheel(double delta);
+  // Scroll as little as needed to show a span of the content.
+  void show(double first, double last);
   std::pair<double, double> thumb(double track) const;
   void press(double at, double track);
   void drag(double at, double track);
@@ -71,7 +73,6 @@ class MessageScroller : public MessageScrollerOptions {
   float progress = 0;
   size_t first(double y) const;
   void restore(double desired);
-  void refresh_sums(size_t first, size_t last);
   void sync_bar();
   bool append_rows(std::span<const Row>, std::unordered_map<gpui::Id, size_t>&);
   void forget(size_t start, size_t inserted);

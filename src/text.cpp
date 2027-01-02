@@ -1,7 +1,7 @@
 #include <bit>
 #include "key_codes.h"
 #include <gpui_kit/events.h>
-#include <gpui_kit/text.h>
+#include <gpui_kit/flow.h>
 #include "markdown_flags.h"
 
 #include <array>
@@ -37,10 +37,6 @@ size_t SourceOffsets::at(size_t index) const {
   return run.value + (run.linear ? index - run.first : 0);
 }
 namespace {
-constexpr auto max_source_bytes = 65536;
-constexpr auto comment_color = 0x8192a3u;
-constexpr auto number_color = 0x277c60u;
-constexpr auto keyword_color = 0x9955ccu;
 constexpr auto alphabet_size = 26;
 constexpr auto last_control = 0x9f;
 constexpr auto delete_code = 0x7f;
@@ -610,8 +606,7 @@ Document markdown(std::string source, const MarkdownExtensions& ext) {
       auto r = node.display;
       if (auto object = plugin(ext.context, node, std::string_view(p.doc.display).substr(r.first, r.last - r.first))) {
         if ((p.doc.object_ranges.empty() || p.doc.object_ranges.rbegin()->second.last <= r.first) && r.last > r.first &&
-            object->height >= object->baseline && object->baseline >= 0 && object->width >= 0 &&
-            std::isfinite(object->width + object->height)) {
+            detail::valid_metrics(object->width, object->height, object->baseline)) {
           p.doc.objects.emplace(r.first, std::move(*object));
           p.doc.object_ranges.emplace(r.first, r);
         }
@@ -698,7 +693,9 @@ std::vector<gpui::TextRun> Document::runs(float size) const {
     for (auto span : highlight(node.target, code)) {
       gpui::TextRun run{r.first + span.range.first, r.first + span.range.last, size};
       using enum HighlightSpan::Kind;
-      run.color = span.kind == keyword ? keyword_color : span.kind == number ? number_color : comment_color;
+      run.color = span.kind == keyword  ? flow_defaults::keyword
+                  : span.kind == number ? flow_defaults::number
+                                        : flow_defaults::comment;
       styles.push_back(std::move(run));
     }
   }
@@ -889,7 +886,8 @@ std::string TextSelection::copy(Endpoint a, Endpoint b, bool raw) const {
 }
 std::vector<HighlightSpan> highlight(std::string_view lang, std::string_view s) {
   std::vector<HighlightSpan> out;
-  if (s.size() > max_source_bytes || (lang != "cpp" && lang != "c++" && lang != "rs" && lang != "rust"))
+  if (s.size() > flow_defaults::highlight_source_bytes ||
+      (lang != "cpp" && lang != "c++" && lang != "rs" && lang != "rust"))
     return out;
   for (size_t i = 0; i < s.size();) {
     auto start = i;

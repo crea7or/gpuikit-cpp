@@ -105,7 +105,16 @@ endif()
 # Initialize only Kit targets. Dependencies above retain their own warning
 # policies, and this directory setting does not propagate to parent projects.
 set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
-set(sources src/backend.cpp src/cache.cpp src/controls.cpp src/text.cpp src/scroll.cpp src/editor.cpp src/paragraphs.cpp src/flow.cpp src/services.cpp src/widgets.cpp
+set(sources src/backend.cpp src/cache.cpp src/controls.cpp src/indicators.cpp src/display.cpp src/visuals.cpp src/presentation.cpp
+    src/settings.cpp src/numbers.cpp src/color_picker.cpp
+    src/plot.cpp src/sankey.cpp src/plot_shapes.cpp src/plot_cartesian.cpp src/chart.cpp
+    src/dock.cpp src/dock_view.cpp src/dock_state.cpp src/resizable.cpp
+    src/editing.cpp src/code_editor.cpp src/rich_text.cpp src/diff.cpp src/diff_view.cpp
+    src/calendar.cpp src/time_field.cpp src/date_picker.cpp
+    src/virtual_list.cpp src/list.cpp src/tree.cpp src/table.cpp src/grid_layout.cpp
+    src/overlays.cpp src/commands.cpp src/notifications.cpp
+    src/composition.cpp src/navigation.cpp src/preferences.cpp src/carousel.cpp
+    src/text.cpp src/scroll.cpp src/editor.cpp src/paragraphs.cpp src/flow.cpp src/services.cpp src/widgets.cpp
   # The HTML5 entity table is not part of the md4c library target.
   "${MD4C_ROOT}/src/entity.c")
 if(GPUI_WINDOWS)
@@ -132,6 +141,7 @@ configure_file(cmake/gpui_kitConfig.cmake.in gpui_kitConfig.cmake @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/gpui_kitConfig.cmake" "${CMAKE_CURRENT_BINARY_DIR}/gpui_kitConfigVersion.cmake" cmake/check_gpui.cmake DESTINATION lib/cmake/gpui_kit)
 install(DIRECTORY include/ DESTINATION include)
 install(FILES LICENSE README.md DESTINATION share/doc/gpui_kit)
+install(FILES third_party/lucide/LICENSE third_party/lucide/README.md DESTINATION share/doc/gpui_kit/lucide)
 install(DIRECTORY docs/ DESTINATION share/doc/gpui_kit/docs)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/kit-version.txt" "${GPUI_KIT_VERSION}\n")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/kit-version.txt" DESTINATION share/doc/gpui_kit)

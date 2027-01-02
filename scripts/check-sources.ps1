@@ -24,7 +24,7 @@ $manifest = Join-Path $root 'sources.sha256'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $sha = [Security.Cryptography.SHA256]::Create()
 try {
-    $names = [string[]]@(Get-ChildItem -LiteralPath "$root/md4c","$root/lunasvg","$root/taffyc" -Recurse -File -Force |
+    $names = [string[]]@(Get-ChildItem -LiteralPath "$root/md4c","$root/lunasvg","$root/taffyc","$root/lucide" -Recurse -File -Force |
         Where-Object FullName -ne $manifest |
         ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\','/') })
     [Array]::Sort($names, [StringComparer]::Ordinal)

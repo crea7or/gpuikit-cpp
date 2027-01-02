@@ -1,6 +1,5 @@
+#include "branch_cases.h"
 #include "counting_text_system.h"
-#include <gpui_kit/kit.h>
-#include "require.h"
 
 #include <array>
 #include <iomanip>
@@ -129,13 +128,7 @@ using namespace std::chrono_literals;
 namespace {
 using gpui::Event;
 using gpui::Kind;
-Event key(unsigned code, bool shift = false, bool ctrl = false) {
-  Event e{Kind::key_down};
-  e.code = code;
-  e.control = ctrl;
-  e.shift = shift;
-  return e;
-}
+using cases::key;
 void layout() {
   constexpr std::array names{"Top", "Bottom", "Left", "Right"};
   for (float p : {0.f, 30.f, 90.f, 150.f, 180.f})
@@ -649,9 +642,9 @@ void editing() {
   a.handle({Kind::input, 0, 0, "a"});
   a.handle({Kind::input, 0, 0, "b"});
   REQUIRE(a.undo() && a.model().text().empty() && a.redo());
-  a.handle(key(control_case::left, true));
+  a.handle(key(control_case::left, false, true));
   REQUIRE(a.model().selected_text() == "b");
-  a.handle(key(control_case::right, true));
+  a.handle(key(control_case::right, false, true));
   REQUIRE(a.model().selected_text().empty());
   a.commit(" word");
   a.handle(key(control_case::left, true, true));
@@ -669,7 +662,7 @@ void editing() {
   a.pointer(Kind::down, 0, 0);
   a.pointer(Kind::up, control_case::mouse_x, 0);
   REQUIRE(!a.model().selected_text().empty());
-  a.handle(key('A', false, true));
+  a.handle(key('A', true));
   a.commit("one\ntwo\nthree\nfour");
   a.present(1, control_case::input_width, control_case::input_height);
   REQUIRE(a.scroll_offset() > 0);
@@ -687,7 +680,7 @@ void editing() {
     return Input::Drop::move;
   }) == Input::Drop::cancel);
   for (auto s : {"Я", "é", "مرحبا", "漢字", "👨‍👩‍👧‍👦"}) {
-    b.handle(key('A', false, true));
+    b.handle(key('A', true));
     b.commit(s);
     auto bytes = b.model().from_utf16({0, b.model().length_utf16()});
     REQUIRE(bytes.last == b.model().text().size());

@@ -139,6 +139,11 @@ void registration() {
                                                            DestroyWindow);
   auto w = window.get();
   REQUIRE(w);
+  // A private, hidden HWND exercises the native UI Automation provider.
+  REQUIRE(!LiveRegion::notify_window(w, "", Politeness::polite));
+  REQUIRE(!LiveRegion::notify_window(w, "\xff", Politeness::polite));
+  REQUIRE(LiveRegion::notify_window(w, "Workspace ready", Politeness::polite));
+  REQUIRE(LiveRegion::notify_window(w, "Action needed", Politeness::assertive));
   fails([&] {
     TextDropTarget t(w, {}, receive);
   });

@@ -10,6 +10,24 @@ This preview targets Windows 11 x64. Public APIs and binary compatibility may ch
 
 ## Try the gallery
 
+Run `build\kit_gallery.exe --charts` to explore seven chart types, hover over values and switch between trends and breakdowns.
+
+Run `build\kit_gallery.exe --dock` to rearrange workspace tabs, resize nested panes, zoom a group and restore a saved layout.
+
+Run `build\kit_gallery.exe --editing` to edit code, compare it in split or unified view, select review notes and inspect element bounds.
+
+Run `build\kit_gallery.exe --dates` to select a travel date range, browse two months and edit departure times.
+
+Run `build\kit_gallery.exe --data` to search 10,000 projects, filter by status in a tree, sort table columns and rearrange grid items.
+
+Run `build\kit_gallery.exe --overlays` to try the command palette, menus, notifications and nested dialogs.
+
+Run `build\kit_gallery.exe --workspace` to explore navigation, tabs, a carousel, disclosures and searchable preferences.
+
+Run `build\kit_gallery.exe --settings` to explore theme switching, ratings, a stepper, numeric editing, color selection and a split save button.
+
+After building, run `build\kit_gallery.exe --display` for [display controls](docs/api.md), including interactive pagination, avatars and loading indicators. The offline SVG catalog includes Lucide icons. See `third_party/lucide/LICENSE` in the source tree or `share/doc/gpui_kit/lucide/LICENSE` in the SDK.
+
 Install the [Windows build tools](docs/build.md). For a new checkout, run these commands in PowerShell.
 
 ```powershell

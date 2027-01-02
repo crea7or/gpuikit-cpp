@@ -17,26 +17,19 @@ constexpr auto line_ratio = 1.4f;
 // Prefer a nearby line to a nearby column when a point is outside the text.
 constexpr auto line_weight = 1000;
 }  // namespace
-void InlineFlow::View::combine(size_t node) {
-  const auto& a = tree[node * 2];
-  const auto& b = tree[node * 2 + 1];
-  tree[node] = {a.height + b.height, std::max(a.width, b.width)};
+InlineFlow::Extent InlineFlow::View::combine(const Extent& a, const Extent& b) {
+  return {a.height + b.height, std::max(a.width, b.width)};
 }
 void InlineFlow::View::rebuild() {
   const auto base = std::bit_ceil(paragraphs.size());
   tree.resize(2 * base);
   for (size_t i = 0; i < paragraphs.size(); ++i)
     tree[base + i] = {paragraphs[i].height, paragraphs[i].natural};
-  for (auto i = base; i > 1; --i)
-    combine(i - 1);
+  detail::refresh_heights(tree, 0, base - 1, combine);
 }
 void InlineFlow::View::update(size_t index) {
-  auto node = tree.size() / 2 + index;
-  tree[node] = {paragraphs[index].height, paragraphs[index].natural};
-  while (node > 1) {
-    node /= 2;
-    combine(node);
-  }
+  tree[tree.size() / 2 + index] = {paragraphs[index].height, paragraphs[index].natural};
+  detail::refresh_heights(tree, index, index, combine);
 }
 double InlineFlow::View::prefix(size_t index) const {
   return detail::prefix_height(tree, index, &Extent::height);
@@ -71,7 +64,7 @@ size_t InlineFlow::paragraph(size_t byte) const {
   return static_cast<size_t>(next - view.paragraphs.begin()) - 1;
 }
 bool InlineFlow::resize_object(size_t byte, float w, float h, float baseline) {
-  if (!doc->objects.contains(byte) || !(w >= 0 && h >= baseline && baseline >= 0) || !std::isfinite(w + h))
+  if (!doc->objects.contains(byte) || !detail::valid_metrics(w, h, baseline))
     return false;
   auto& object = overrides.try_emplace(byte, doc->objects.at(byte)).first->second;
   if (object.width == w && object.height == h && object.baseline == baseline)
@@ -476,13 +469,8 @@ gpui::Rect InlineFlow::reveal(LayoutSource cache, size_t byte) {
       fill(cache);
     }
     if (all[index].wide) {
-      const auto left = caret.x - horizontal.offset();
       // DirectWrite reports insertion points with zero width.
-      const auto right = left + std::max(1.f, caret.w);
-      if (left < 0)
-        horizontal.wheel(left);
-      else if (right > view.width)
-        horizontal.wheel(right - view.width);
+      horizontal.show(caret.x, double(caret.x) + std::max(1.f, caret.w));
       caret.x -= static_cast<float>(horizontal.offset());
     }
     caret.y = static_cast<float>(top() + y);

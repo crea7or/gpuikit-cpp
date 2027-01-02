@@ -416,6 +416,16 @@ void host() {
 }  // namespace
 bool extended(std::string_view);
 void branches();
+void indicators();
+void display_controls();
+void settings_controls();
+void composition_controls();
+void chart_controls();
+void docking_controls();
+void editing_controls();
+void date_controls();
+void data_controls();
+void overlay_controls();
 namespace cases {
 void regressions();
 }
@@ -438,6 +448,16 @@ int main(int argc, char** argv) try {
   for (auto [name, fn] : {std::pair<const char*, void (*)()>{"rust", rust},
                           {"scroll", scroll},
                           {"controls", controls},
+                          {"indicators", indicators},
+                          {"display", display_controls},
+                          {"settings", settings_controls},
+                          {"composition", composition_controls},
+                          {"chart_controls", chart_controls},
+                          {"docking_controls", docking_controls},
+                          {"editing_controls", editing_controls},
+                          {"dates", date_controls},
+                          {"data", data_controls},
+                          {"overlays", overlay_controls},
                           {"rich", rich},
                           {"host", host}})
     if (requested.empty() || requested == name) {

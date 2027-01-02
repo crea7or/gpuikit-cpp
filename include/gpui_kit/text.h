@@ -1,6 +1,7 @@
 #pragma once
 #include <gpui/text.h>
 
+#include <cmath>
 #include <map>
 namespace gpui_kit {
 class VisualCarets {
@@ -126,6 +127,14 @@ class Input {
     return byte <= client.text().size() && client.shaped().ceiling_stop(byte, client.text().size()) == byte;
   }
   void edit(const gpui::Event&);
+  bool replay(bool forward) {
+    interrupt();
+    const bool ok = client.replay(forward);
+    if (ok)
+      spelling.clear();
+    reveal();
+    return ok;
+  }
   std::vector<gpui::TextRange> spelling;
 
  public:
@@ -155,22 +164,8 @@ class Input {
       client.copy(c);
   }
   void paste(gpui::Clipboard&);
-  bool undo() {
-    interrupt();
-    bool ok = client.replay(false);
-    if (ok)
-      spelling.clear();
-    reveal();
-    return ok;
-  }
-  bool redo() {
-    interrupt();
-    bool ok = client.replay(true);
-    if (ok)
-      spelling.clear();
-    reveal();
-    return ok;
-  }
+  bool undo() { return replay(false); }
+  bool redo() { return replay(true); }
   // Release all undo and redo steps. The text and an active composition remain.
   void clear_history() {
     group.reset();
@@ -231,6 +226,11 @@ struct MarkdownNode {
   std::string target;
   gpui::TextRange source{};
 };
+namespace detail {
+inline bool valid_metrics(float width, float height, float baseline) {
+  return width >= 0 && height >= baseline && baseline >= 0 && std::isfinite(width + height);
+}
+}  // namespace detail
 struct InlineElement {
   std::string fallback;
   float width, height, baseline;

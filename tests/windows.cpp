@@ -30,8 +30,8 @@ inline constexpr auto pixel_threshold = 80;
 inline constexpr auto min_pixels = 10;
 inline constexpr auto green = 0x00ff00;
 inline constexpr auto long_label_length = 300;
-inline constexpr auto blue = 0x0000ff;
-inline constexpr auto red = 0xff0000;
+inline constexpr auto blue = 0x0000ffU;
+inline constexpr auto red = 0xff0000U;
 inline constexpr auto wrap_width = 154;
 inline constexpr auto atlas_width = 160;
 inline constexpr auto half_width = 60;
@@ -437,9 +437,27 @@ bool inspect(HWND hwnd) {
   SysFreeString(name);
   CONTROLTYPEID role{};
   BOOL enabled{}, focusable{};
-  return ok && SUCCEEDED(found->get_CurrentControlType(&role)) && role == UIA_EditControlTypeId &&
-         SUCCEEDED(found->get_CurrentIsEnabled(&enabled)) && enabled &&
-         SUCCEEDED(found->get_CurrentIsKeyboardFocusable(&focusable)) && focusable;
+  ok = ok && SUCCEEDED(found->get_CurrentControlType(&role)) && role == UIA_EditControlTypeId &&
+       SUCCEEDED(found->get_CurrentIsEnabled(&enabled)) && enabled &&
+       SUCCEEDED(found->get_CurrentIsKeyboardFocusable(&focusable)) && focusable;
+  auto has_control = [&](const wchar_t* label, CONTROLTYPEID expected) {
+    if (FAILED(InitVariantFromString(label, &v)))
+      return false;
+    match.Reset();
+    hr = u->CreatePropertyCondition(UIA_NamePropertyId, v, &match);
+    VariantClear(&v);
+    found.Reset();
+    return SUCCEEDED(hr) && SUCCEEDED(root->FindFirst(TreeScope_Descendants, match.Get(), &found)) && found &&
+           SUCCEEDED(found->get_CurrentControlType(&role)) && role == expected;
+  };
+  return ok && has_control(L"Import progress", UIA_ProgressBarControlTypeId) &&
+         has_control(L"Star 1 / 5", UIA_ButtonControlTypeId) &&
+         has_control(L"Workspace overview", UIA_TabItemControlTypeId) &&
+         has_control(L"Workspace ready", UIA_GroupControlTypeId) &&
+         has_control(L"Project records", UIA_TableControlTypeId) && has_control(L"Minute", UIA_SpinnerControlTypeId) &&
+         has_control(L"Code review", UIA_GroupControlTypeId) &&
+         has_control(L"Docked notes", UIA_TabItemControlTypeId) &&
+         has_control(L"Weekly revenue", UIA_ImageControlTypeId);
 }
 struct AutomationView final : View {
   std::unique_ptr<TextSystem> native = windows_text();
@@ -457,6 +475,89 @@ struct AutomationView final : View {
     auto e = input->present(1, desktop_case::editor_width, desktop_case::editor_height);
     e.accessibleName = "Draft";
     scene.add(std::move(e));
+    kit::ProgressCircle progress;
+    progress.label = "Import progress";
+    progress.percent = desktop_case::second_row_y;
+    scene.add(progress.present(2,
+                               {0, desktop_case::second_row_y, desktop_case::row_height, desktop_case::row_height},
+                               *kit::Theme{}.snapshot()));
+    kit::Rating{}.paint(scene,
+                        3,
+                        {0, desktop_case::atlas_height, desktop_case::editor_width, desktop_case::row_height},
+                        *kit::Theme{}.snapshot());
+    constexpr Id tab_list = 10, overview = 11;
+    kit::TabBar tabs;
+    tabs.items = {{overview, "Workspace overview"}};
+    tabs.selected = overview;
+    tabs.paint(scene,
+               tab_list,
+               {0,
+                desktop_case::atlas_height + desktop_case::row_height,
+                desktop_case::editor_width,
+                desktop_case::row_height},
+               *kit::Theme{}.snapshot(),
+               "Pages");
+    constexpr Id region = 20;
+    constexpr Id time_field_id = 40;
+    kit::TimeField time;
+    time.paint(scene,
+               time_field_id,
+               {0,
+                desktop_case::atlas_height + 4 * desktop_case::row_height,
+                desktop_case::editor_width,
+                desktop_case::row_height},
+               *kit::Theme{}.snapshot());
+    constexpr Id review_id = 60;
+    constexpr float review_row = 5;
+    kit::Diff review;
+    review.name = "Code review";
+    review.reset({kit::DiffFile::compare("test", "A", "B")});
+    review.paint(scene,
+                 review_id,
+                 {0,
+                  desktop_case::atlas_height + review_row * desktop_case::row_height,
+                  desktop_case::editor_width,
+                  desktop_case::row_height},
+                 *kit::Theme{}.snapshot());
+    constexpr Id dock_id = 400;
+    constexpr float dock_row = 6;
+    kit::DockArea area;
+    area.restore({{1, {{2, "notes", "Docked notes"}}}});
+    area.paint(scene,
+               dock_id,
+               {0,
+                desktop_case::atlas_height + dock_row * desktop_case::row_height,
+                desktop_case::editor_width,
+                desktop_case::row_height},
+               *kit::Theme{}.snapshot());
+    constexpr Id chart_id = 500;
+    constexpr float chart_row = 7;
+    kit::LineChart plot;
+    plot.name = "Weekly revenue";
+    plot.reset({{}, {{"Revenue", {1, 2}}}});
+    plot.paint(scene,
+               chart_id,
+               {0,
+                desktop_case::atlas_height + chart_row * desktop_case::row_height,
+                desktop_case::editor_width,
+                desktop_case::row_height},
+               *kit::Theme{}.snapshot());
+    kit::Table records;
+    records.caption = "Project records";
+    records.paint(scene,
+                  region + 1,
+                  {0,
+                   desktop_case::atlas_height + 3 * desktop_case::row_height,
+                   desktop_case::editor_width,
+                   desktop_case::row_height},
+                  *kit::Theme{}.snapshot());
+    kit::LiveRegion{"Workspace ready"}.paint(scene,
+                                             region,
+                                             {0,
+                                              desktop_case::atlas_height + 2 * desktop_case::row_height,
+                                              desktop_case::editor_width,
+                                              desktop_case::row_height},
+                                             *kit::Theme{}.snapshot());
     return scene;
   }
   void drawn(DrawOutcome outcome) override {
@@ -499,20 +600,21 @@ int main(int argc, char** argv) try {
       }
       Scene render(float w, float h, Id) override {
         Scene scene;
-        scene.add({1, {0, 0, w, h}, "", Role::button, active ? 0xff0000u : 0x0000ffu, 0});
+        scene.add({1, {0, 0, w, h}, "", Role::button, active ? desktop_case::red : desktop_case::blue, 0});
         return scene;
       }
     } view;
-    NativeCapture capture(37, 19, Mode::warp);
+    constexpr unsigned replay_width = 37, replay_height = 19;
+    NativeCapture capture(replay_width, replay_height, Mode::warp);
     std::vector<unsigned char> pixels;
     capture.draw(view, pixels);
-    check(pixels[2] == 255, "replay blue");
+    check(pixels[2] == uiDefaults::channelMax, "replay blue");
     for (auto kind : {Kind::down, Kind::up}) {
       Event e{kind, 4, 4};
       view.event(e, capture.frame().window.dispatch(e));
     }
     capture.draw(view, pixels);
-    check(pixels[0] == 255, "replayed click");
+    check(pixels[0] == uiDefaults::channelMax, "replayed click");
     return 0;
   }
   if (mode == "menu")

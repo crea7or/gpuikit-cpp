@@ -612,12 +612,25 @@ void Input::paint_editor(gpui::Scene& scene, gpui::Element editor, gpui::Id firs
   const auto box = editor.bounds;
   const auto id = editor.id;
   const auto color = editor.foreground;
+  // Keep the placeholder separate from the value exposed to accessibility.
+  auto hint = client.text().empty() ? editor.placeholder.str() : std::string{};
   editor.paintText = false;
   if (masked)
     editor.text = display_text();
   scene.add(std::move(editor));
   const auto inner = editor_content(box);
   prepare_view(inner.w, inner.h, true);
+  if (!hint.empty()) {
+    gpui::Element placeholder{0, inner, std::move(hint), gpui::Role::label};
+    placeholder.parent = id;
+    placeholder.hitTest = placeholder.tabStop = false;
+    placeholder.clip = inner;
+    placeholder.foreground = color;
+    placeholder.fillOpacity = 0;
+    constexpr float hint_opacity = 0.5f;
+    placeholder.opacity = hint_opacity;
+    scene.add(std::move(placeholder));
+  }
   paint_contents(scene, id, inner, color, first_child);
   painted_id = id;
   painted_width = box.w;
@@ -657,9 +670,10 @@ void Input::paint_contents(
       auto& b = blocks->blocks[i];
       if (b.top >= scroll + box.h)
         break;
-      add({0, b.top, box.w + across, b.entry->box.h}, b.entry->text, 0, 1);
+      if (!b.entry->text.empty())
+        add({0, b.top, box.w + across, b.entry->box.h}, b.entry->text, 0, 1);
     }
-  } else
+  } else if (!client.text().empty())
     add({0, 0, box.w + across, shape.height()}, display_text(), 0, 1);
   if (blink({}) && selected.first == selected.last) {
     auto r = caret(selected.first);

@@ -64,6 +64,7 @@ struct Overlay {
   std::vector<Id> controls;
   Id restore = 0;
   bool restore_keyboard = false;
+  bool trap = true;
 };
 class Root {
   std::vector<Overlay> stack;
@@ -77,6 +78,7 @@ class Root {
   bool focus(Id, bool via_keyboard);
   bool open(Overlay);
   bool dismiss(Id);
+  bool remove(Id);
   bool escape() { return dismiss(top()); }
   void tab(bool reverse = false);
   void deactivate();
@@ -119,11 +121,14 @@ class Choices : public ChoiceEvents {
   std::vector<Option> options;
   std::set<Id> chosen;
   Id active = 0;
+  Id first_enabled() const;
 
  public:
   explicit Choices(ChoiceMode m) : mode(m) {}
 
   bool handle(const gpui::Event&, Id, bool rtl = false);
+  // The first selected option, or null. Valid until the next reset.
+  const Option* selection() const;
   Id active_panel() const;
   void reset(std::vector<Option>);
   bool move(bool forward, bool rtl = false);
@@ -153,6 +158,7 @@ class Slider {
   gpui::Element present(Id, Rect, double) const;
 };
 class OtpInput {
+  bool disabled = false;
   size_t length;
   std::string code;
   size_t caret = 0;
@@ -163,6 +169,7 @@ class OtpInput {
       throw std::invalid_argument("length");
   }
   enum class Event { ignored, change, complete };
+  void set_disabled(bool value) { disabled = value; }
   Event edit(std::string_view);
   void set(std::string s) {
     code = std::move(s);
@@ -196,6 +203,7 @@ struct Toast {
   bool paused = false;
   Time age{};
   ToastPhase phase = ToastPhase::starting;
+  float opacity(bool reduced) const;
 };
 struct ToastChanges {
   std::vector<Id> presented, ending, removed;

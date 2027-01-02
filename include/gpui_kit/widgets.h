@@ -18,6 +18,15 @@ struct Panel {
   bool rtl = false, confirm_enabled = true;
   std::string title, confirm = "OK", cancel = "Cancel";
   std::function<void(DialogChangeReason)> changed;
+  std::string description = {}, close_label = "Close";
+  Id close_id = 0;
+  bool modal = true, escape_enabled = true, actions = false;
+  std::optional<bool> outside_close = {};
+  float dismiss_below = 0;
+  std::optional<float> margin_top = {}, max_width = {};
+  Align align = Align::start;
+  std::function<bool(DialogChangeReason)> allow_close = {};
+  std::function<void(gpui::Scene&, Rect, const ThemeTokens&)> content = {};
 };
 class WindowRoot {
   struct State;
@@ -32,6 +41,7 @@ class WindowRoot {
    public:
     bool dismiss(DialogChangeReason = DialogChangeReason::programmatic) const;
     bool active() const;
+    bool remove() const;
   };
   explicit WindowRoot(std::function<void()> invalidate = {});
   ~WindowRoot();
@@ -45,6 +55,7 @@ class WindowRoot {
   TextSelection& selection();
   void tooltip(Id, std::weak_ptr<void>, Rect, std::string, Time delay = Time{widgets_defaults::tooltip_delay_ms});
   void cancel_tooltip();
+  void tooltip_options(Placement, Align, float gap, Time grace, bool enabled = true);
   void deactivate();
   bool route(const gpui::Event&, Id, Input* editor = nullptr, const std::function<bool()>& accept_suggestion = {});
   void paint(gpui::Scene&, Rect, const ThemeTokens&, Time delta);
@@ -64,6 +75,9 @@ struct SliderState {
   // Set from a press on coinciding thumbs until the pointer moves away.
   bool undecided = false;
   float press_x = 0;
+  bool disabled = false;
+  std::function<void()> released = {};
+  bool set_accessible(double value, unsigned thumb = 0);
   bool handle(const gpui::Event&, Rect, bool rtl = false);
   void paint(gpui::Scene&, Id, Rect, const ThemeTokens&, std::string label, bool rtl = false) const;
 };
@@ -72,6 +86,14 @@ struct Switch {
   float position = 0;
   bool handle(const gpui::Event&);
   void paint(gpui::Scene&, Id, Rect, std::string, const ThemeTokens&, Time);
+  void paint_labeled(gpui::Scene&,
+                     Id,
+                     Rect,
+                     std::string,
+                     const ThemeTokens&,
+                     Time,
+                     bool label_first = false,
+                     std::optional<unsigned> accent = {});
 };
 class Select {
   Choices options{ChoiceMode::select};
@@ -82,6 +104,10 @@ class Select {
  public:
   void reset(std::vector<Option>);
   bool open();
+  void dismiss() {
+    options.cancel();
+    showing = false;
+  }
   bool handle(const gpui::Event&);
   bool handle(const gpui::Event&, Id target);
   std::optional<Id> value() const;

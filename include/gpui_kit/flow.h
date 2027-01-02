@@ -14,6 +14,7 @@ inline constexpr auto keyword = 0x9955cc;
 inline constexpr auto number = 0x277c60;
 inline constexpr auto comment = 0x8192a3;
 inline constexpr auto highlight_capacity = 16;
+inline constexpr auto highlight_source_bytes = 65536;
 }  // namespace flow_defaults
 
 struct InlineRenderContext {
@@ -78,7 +79,7 @@ class InlineFlow {
     TextViewStyle style;
     float width = 0;
     std::vector<Extent> tree;
-    void combine(size_t node);
+    static Extent combine(const Extent&, const Extent&);
     void rebuild();
     void update(size_t index);
     double prefix(size_t index) const;

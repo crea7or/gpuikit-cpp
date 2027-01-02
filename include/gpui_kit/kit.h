@@ -1,6 +1,17 @@
 #pragma once
 #include <gpui_kit/backend.h>
 #include <gpui_kit/controls.h>
+#include <gpui_kit/composition.h>
+#include <gpui_kit/data.h>
+#include <gpui_kit/calendar.h>
+#include <gpui_kit/editing.h>
+#include <gpui_kit/dock.h>
+#include <gpui_kit/chart.h>
+#include <gpui_kit/diff.h>
+#include <gpui_kit/display.h>
+#include <gpui_kit/indicators.h>
+#include <gpui_kit/overlays.h>
 #include <gpui_kit/scroll.h>
+#include <gpui_kit/settings.h>
 #include <gpui_kit/text.h>
 #include <gpui_kit/widgets.h>
